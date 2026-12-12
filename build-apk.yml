@@ -1,4 +1,4 @@
-name: Build APK
+name: .github/workflows/build-apk.yml
 # Builds the COTK HP Android app entirely in the cloud and publishes app-debug.apk
 # under the repository's "Releases" page. Nothing else is needed in the repo.
 on:
