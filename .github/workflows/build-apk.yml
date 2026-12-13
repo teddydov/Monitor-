@@ -1,6 +1,6 @@
-name: .github/workflows/build-apk.yml
-# Builds the COTK HP Android app entirely in the cloud and publishes app-debug.apk
-# under the repository's "Releases" page. Nothing else is needed in the repo.
+name: Build APK
+# Builds the COTK HP Android app in the cloud and publishes app-debug.apk under "Releases".
+# Updating later: upload a new hp-monitor.js to the repo root (it overrides the built-in script).
 on:
   push:
     branches: [ main, master ]
@@ -70,8 +70,8 @@ jobs:
                   applicationId "com.cotk.hpmonitor"
                   minSdk 26
                   targetSdk 34
-                  versionCode 1
-                  versionName "1.0"
+                  versionCode Integer.parseInt(System.getenv("GITHUB_RUN_NUMBER") ?: "1")
+                  versionName "2.1"
               }
 
               buildTypes {
@@ -391,198 +391,55 @@ jobs:
               return { enemies: enemies, party: party };
             }
 
-            // ── Overlay DOM (mobile-friendly, auto-hides outside battle) ──
-            var o = document.createElement('div');
-            o.id = 'mob-hp-overlay';
-            o.style.display = 'none';
-            o.innerHTML = [
-              '<style>',
-              '#mob-hp-overlay{position:fixed;top:8px;left:8px;z-index:99999;',
-              'background:rgba(10,8,5,.85);border:1px solid rgba(212,175,55,.4);',
-              'border-radius:6px;padding:2px 6px 4px;font-family:system-ui,sans-serif;',
-              'font-size:11px;color:#e8dcc8;min-width:170px;max-width:230px;',
-              'pointer-events:none;user-select:none;-webkit-user-select:none;',
-              'box-shadow:0 2px 12px rgba(0,0,0,.5);direction:ltr;text-align:left}',
-              '#mob-hp-overlay .T{pointer-events:auto;touch-action:none;cursor:move;',
-              'font-size:11px;color:rgba(212,175,55,.8);padding:5px 0;',
-              'display:flex;justify-content:space-between;align-items:center}',
+            // ════════════════════════════════════════════════════════════
+            //  v2: זיכרון מיקום, כפתור צף להפעלה/כיבוי, ומעקב AFK
+            // ════════════════════════════════════════════════════════════
+            var LS = 'cotkhp_';
+            function lsGet(k, d) {
+              try { var v = localStorage.getItem(LS + k); return v === null ? d : JSON.parse(v); } catch (e) { return d; }
+            }
+            function lsSet(k, v) { try { localStorage.setItem(LS + k, JSON.stringify(v)); } catch (e) {} }
+            function esc(s) {
+              return String(s).replace(/[&<>"']/g, function (c) {
+                return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+              });
+            }
+
+            var enabled = lsGet('enabled', true);      // הכפתור הצף: האם המוניטור מותר להופיע
+            var collapsed = lsGet('collapsed', false);
+            var sortMode = lsGet('sort', 'xp');
+
+            // ── CSS ──
+            var styleEl = document.createElement('style');
+            styleEl.id = 'cotkhp-style';
+            styleEl.textContent = [
+              '#mob-hp-overlay{position:fixed;top:8px;left:8px;z-index:99999;background:rgba(10,8,5,.85);',
+              'border:1px solid rgba(212,175,55,.4);border-radius:6px;padding:2px 6px 4px;',
+              'font-family:system-ui,sans-serif;font-size:11px;color:#e8dcc8;min-width:170px;max-width:230px;',
+              'pointer-events:none;user-select:none;-webkit-user-select:none;box-shadow:0 2px 12px rgba(0,0,0,.5);',
+              'direction:ltr;text-align:left}',
+              '#mob-hp-overlay .T{pointer-events:auto;touch-action:none;cursor:move;font-size:11px;',
+              'color:rgba(212,175,55,.8);padding:5px 0;display:flex;justify-content:space-between;align-items:center}',
               '#mob-hp-overlay .X{cursor:pointer;padding:0 10px;font-size:18px;line-height:1;opacity:.8}',
               '#mob-hp-overlay.C #mho-c{display:none}',
-              '#mob-hp-overlay .S{margin-bottom:5px;padding-bottom:3px;',
-              'border-bottom:1px solid rgba(212,175,55,.15)}',
+              '#mob-hp-overlay .S{margin-bottom:5px;padding-bottom:3px;border-bottom:1px solid rgba(212,175,55,.15)}',
               '#mob-hp-overlay .S:last-child{margin-bottom:0;padding-bottom:0;border-bottom:none}',
-              '#mob-hp-overlay .L{font-size:10px;color:rgba(212,175,55,.5);',
-              'margin-bottom:2px;text-transform:uppercase;letter-spacing:.5px}',
+              '#mob-hp-overlay .L{font-size:10px;color:rgba(212,175,55,.5);margin-bottom:2px;text-transform:uppercase;letter-spacing:.5px}',
               '#mob-hp-overlay .R{display:flex;align-items:center;gap:5px;margin-bottom:2px}',
               '#mob-hp-overlay .R.A{outline:1px solid rgba(212,175,55,.3);outline-offset:1px;border-radius:3px}',
-              '#mob-hp-overlay .N{flex:0 0 auto;max-width:70px;overflow:hidden;',
-              'text-overflow:ellipsis;white-space:nowrap;font-size:11px}',
-              '#mob-hp-overlay .W{flex:1;height:9px;background:rgba(255,255,255,.08);',
-              'border-radius:3px;overflow:hidden}',
+              '#mob-hp-overlay .N{flex:0 0 auto;max-width:70px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px}',
+              '#mob-hp-overlay .W{flex:1;height:9px;background:rgba(255,255,255,.08);border-radius:3px;overflow:hidden}',
               '#mob-hp-overlay .F{height:100%;border-radius:3px;transition:width .15s ease}',
               '#mob-hp-overlay .hh{background:linear-gradient(90deg,#2d8a4e,#4ade80)}',
               '#mob-hp-overlay .hm{background:linear-gradient(90deg,#b8860b,#f0c040)}',
               '#mob-hp-overlay .hl{background:linear-gradient(90deg,#991b1b,#ef4444)}',
               '#mob-hp-overlay .hd{background:#333;width:0!important}',
               '#mob-hp-overlay .hp{background:linear-gradient(90deg,#1d6fa5,#60a5fa)}',
-              '#mob-hp-overlay .V{flex:0 0 auto;font-size:10px;color:#aaa;min-width:50px;',
-              'text-align:left;font-variant-numeric:tabular-nums}',
+              '#mob-hp-overlay .V{flex:0 0 auto;font-size:10px;color:#aaa;min-width:50px;text-align:left;font-variant-numeric:tabular-nums}',
               '#mob-hp-overlay .D .N{color:#666;text-decoration:line-through}',
               '#mob-hp-overlay .D .V{color:#555}',
-              '</style>',
-              '<div class="T"><span>HP Monitor</span><span class="X">\u2013</span></div>',
-              '<div id="mho-c"></div>'
-            ].join('');
-            document.body.appendChild(o);
-
-            // ── Drag by the title bar (mouse + touch via Pointer Events) ──
-            var T = o.querySelector('.T');
-            var dr = false, ddx = 0, ddy = 0;
-            T.addEventListener('pointerdown', function (e) {
-              if (e.target.classList.contains('X')) return;
-              dr = true;
-              var r = o.getBoundingClientRect();
-              ddx = e.clientX - r.left;
-              ddy = e.clientY - r.top;
-              try { T.setPointerCapture(e.pointerId); } catch (err) {}
-              e.preventDefault();
-            });
-            T.addEventListener('pointermove', function (e) {
-              if (!dr) return;
-              var x = Math.max(0, Math.min(window.innerWidth - o.offsetWidth, e.clientX - ddx));
-              var y = Math.max(0, Math.min(window.innerHeight - o.offsetHeight, e.clientY - ddy));
-              o.style.left = x + 'px';
-              o.style.top = y + 'px';
-            });
-            function endDrag() { dr = false; }
-            T.addEventListener('pointerup', endDrag);
-            T.addEventListener('pointercancel', endDrag);
-
-            // ── Collapse / expand ──
-            var X = o.querySelector('.X');
-            X.addEventListener('click', function () {
-              o.classList.toggle('C');
-              X.textContent = o.classList.contains('C') ? '+' : '\u2013';
-            });
-
-            // ── Render helpers ──
-            var ct = document.getElementById('mho-c');
-
-            function hc(p) {
-              return p <= 0 ? 'hd' : p <= 25 ? 'hl' : p <= 60 ? 'hm' : 'hh';
-            }
-
-            function fmt(h, m) {
-              if (m >= 10000) return (h / 1000).toFixed(1) + 'k/' + (m / 1000).toFixed(1) + 'k';
-              return Math.round(h) + '/' + Math.round(m);
-            }
-
-            function bar(e) {
-              var p = e.mx > 0 ? Math.max(0, Math.min(100, e.hp / e.mx * 100)) : 0;
-              var dead = !e.a || e.hp <= 0;
-              var cls = dead ? 'hd' : (e.party ? 'hp' : hc(p));
-              return '<div class="R' + (dead ? ' D' : '') + (e.active ? ' A' : '') + '">' +
-                '<span class="N" title="' + e.n + '">' + e.n + '</span>' +
-                '<div class="W"><div class="F ' + cls + '" style="width:' + p + '%"></div></div>' +
-                '<span class="V">' + (dead ? 'DEAD' : fmt(e.hp, e.mx)) + '</span></div>';
-            }
-
-            // ── Update loop (250ms). Hidden unless a battle is on screen ──
-            var empty = 0;
-            function upd() {
-              var data = getHpBars();
-              if (data.enemies.length === 0 && data.party.length === 0) {
-                if (++empty >= 8) o.style.display = 'none'; // ~2s grace to avoid flicker
-                return;
-              }
-              empty = 0;
-              o.style.display = '';
-              var html = '';
-              if (data.enemies.length > 0) {
-                var alive = data.enemies.filter(function (e) { return e.a && e.hp > 0; }).length;
-                html += '<div class="S"><div class="L">Enemies (' + alive + '/' + data.enemies.length + ')</div>';
-                data.enemies.forEach(function (e) { html += bar(e); });
-                html += '</div>';
-              }
-              if (data.party.length > 0) {
-                html += '<div class="S"><div class="L">Party</div>';
-                data.party.forEach(function (e) { e.party = true; html += bar(e); });
-                html += '</div>';
-              }
-              ct.innerHTML = html;
-            }
-
-            var tm = setInterval(upd, 250);
-            upd();
-
-            // ── Public API ──
-            window.__mobHpOverlay = {
-              destroy: function () {
-                clearInterval(tm);
-                o.remove();
-                delete window.__mobHpOverlay;
-              }
-            };
-          })();
-          COTK_EOF
-          mkdir -p "$(dirname 'app/src/main/res/values/strings.xml')"
-          cat > 'app/src/main/res/values/strings.xml' << 'COTK_EOF'
-          <?xml version="1.0" encoding="utf-8"?>
-          <resources>
-              <string name="app_name">COTK HP</string>
-          </resources>
-          COTK_EOF
-          mkdir -p "$(dirname 'app/src/main/res/values/colors.xml')"
-          cat > 'app/src/main/res/values/colors.xml' << 'COTK_EOF'
-          <?xml version="1.0" encoding="utf-8"?>
-          <resources>
-              <color name="ic_launcher_background">#1A1208</color>
-          </resources>
-          COTK_EOF
-          mkdir -p "$(dirname 'app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml')"
-          cat > 'app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml' << 'COTK_EOF'
-          <?xml version="1.0" encoding="utf-8"?>
-          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
-              <background android:drawable="@color/ic_launcher_background" />
-              <foreground android:drawable="@drawable/ic_launcher_foreground" />
-          </adaptive-icon>
-          COTK_EOF
-          mkdir -p "$(dirname 'app/src/main/res/drawable/ic_launcher_foreground.xml')"
-          cat > 'app/src/main/res/drawable/ic_launcher_foreground.xml' << 'COTK_EOF'
-          <?xml version="1.0" encoding="utf-8"?>
-          <vector xmlns:android="http://schemas.android.com/apk/res/android"
-              android:width="108dp"
-              android:height="108dp"
-              android:viewportWidth="48"
-              android:viewportHeight="48">
-              <group android:translateX="12" android:translateY="12">
-                  <path
-                      android:fillColor="#EF4444"
-                      android:pathData="M12,21.35l-1.45,-1.32C5.4,15.36 2,12.28 2,8.5 2,5.42 4.42,3 7.5,3c1.74,0 3.41,0.81 4.5,2.09C13.09,3.81 14.76,3 16.5,3 19.58,3 22,5.42 22,8.5c0,3.78 -3.4,6.86 -8.55,11.54L12,21.35z" />
-              </group>
-          </vector>
-          COTK_EOF
-
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-
-      - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.7'
-
-      - name: Build debug APK
-        run: gradle assembleDebug
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: cotk-hp-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
-
-      - name: Publish APK to Releases
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: build-${{ github.run_number }}
-          name: COTK HP build ${{ github.run_number }}
-          files: app/build/outputs/apk/debug/app-debug.apk
+              '#cotkhp-dock{position:fixed;top:8px;left:8px;z-index:100000;display:flex;gap:6px;padding:3px;',
+              'border-radius:24px;background:rgba(0,0,0,.3);touch-action:none;user-select:none;-webkit-user-select:none;cursor:grab}',
+              '#cotkhp-dock .cx-b{width:36px;height:36px;border-radius:50%;background:rgba(10,8,5,.9);',
+              'border:2px solid #4ade80;display:flex;align-items:center;justify-content:center;font-size:17px;line-height:1}',
+              '#cot
