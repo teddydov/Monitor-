@@ -3,7 +3,7 @@ name: Build APK
 on:
   push:
     branches: [ main, master ]
-    paths: [ 'project.zip', 'hp-monitor.js' ]
+    paths: [ 'project.zip', 'hp-monitor-mobile.user.js' ]
   workflow_dispatch:
 
 permissions:
