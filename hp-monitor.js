@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         COTK HP Monitor (Mobile)
 // @namespace    playcotk-hp-monitor
-// @version      2.8
-// @description  מוניטור חיים צף + תצוגת עדר + כפתור רענון דף + מעקב AFK
+// @version      2.9
+// @description  מוניטור חיים צף (מהיר וקל) + תצוגת עדר + כפתור רענון דף + מעקב AFK
 // @match        https://www.playcotk.com/*
 // @match        https://playcotk.com/*
 // @run-at       document-idle
@@ -14,6 +14,34 @@ try {
   if (window.__mobHpOverlay) window.__mobHpOverlay.destroy();
 
   var MAX_MOBS = 8;
+  var cachedFiberKey = null;
+  var lastBsRaw = '';
+  var lastBsObj = null;
+
+  function getFiberKey(el) {
+    if (cachedFiberKey && (cachedFiberKey in el)) return cachedFiberKey;
+    var ks = Object.keys(el);
+    for (var i = 0; i < ks.length; i++) {
+      var k = ks[i];
+      if (k.indexOf('__reactFiber$') === 0 || k.indexOf('__reactInternalInstance$') === 0) {
+        cachedFiberKey = k;
+        return k;
+      }
+    }
+    return null;
+  }
+
+  function parseCachedBs(raw) {
+    if (typeof raw !== 'string' || raw.length <= 2) return null;
+    if (raw === lastBsRaw) return lastBsObj;
+    try {
+      lastBsObj = JSON.parse(raw);
+      lastBsRaw = raw;
+      return lastBsObj;
+    } catch (e) {
+      return null;
+    }
+  }
 
   function extractName(lbl) {
     if (!lbl) return '???';
@@ -51,42 +79,63 @@ try {
     return ('alive' in m) ? (!!m.alive && m.hp > 0) : (m.hp > 0);
   }
 
-  function findBattleState() {
-    var bars = document.querySelectorAll('[data-hp]');
-    if (bars.length === 0) return null;
-    var el = bars[0];
-    var fk = Object.keys(el).find(function (k) {
-      return k.indexOf('__reactFiber$') === 0 || k.indexOf('__reactInternalInstance$') === 0;
-    });
+  function findBattleState(firstBar) {
+    var el = firstBar || document.querySelector('[data-hp]');
+    if (!el) return null;
+    var fk = getFiberKey(el);
     if (!fk || !el[fk]) return null;
-    var f = el[fk];
+    var rootF = el[fk];
+
+    // מעבר 1 מהיר: בדיקת Context Providers בלבד (ללא הקצאות Object.keys)
+    var f = rootF;
     for (var i = 0; i < 40 && f; i++) {
       var p = f.memoizedProps || f.pendingProps;
       if (p && p.value && typeof p.value === 'object') {
         var v = p.value;
-        if (v.spectatedCharacter && v.spectatedCharacter.battle_state) {
-          try { return JSON.parse(v.spectatedCharacter.battle_state); } catch (e) {}
+        if (v.spectatedCharacter && typeof v.spectatedCharacter.battle_state === 'string') {
+          var r1 = parseCachedBs(v.spectatedCharacter.battle_state);
+          if (r1) return r1;
         }
-        if (v.character && v.character.battle_state) {
-          try { return JSON.parse(v.character.battle_state); } catch (e) {}
+        if (v.character && typeof v.character.battle_state === 'string') {
+          var r2 = parseCachedBs(v.character.battle_state);
+          if (r2) return r2;
         }
-        if (v.battle_state && typeof v.battle_state === 'string') {
-          try { return JSON.parse(v.battle_state); } catch (e) {}
+        if (typeof v.battle_state === 'string') {
+          var r3 = parseCachedBs(v.battle_state);
+          if (r3) return r3;
         }
       }
+      f = f.return;
+    }
+
+    // מעבר 2 (רק אם לא נמצא ב-Context): חיפוש ב-hooks
+    f = rootF;
+    for (var j = 0; j < 40 && f; j++) {
       var hook = f.memoizedState;
       var hi = 0;
-      while (hook && hi < 30) {
+      while (hook && hi < 24) {
         var ms = hook.memoizedState;
         if (ms && typeof ms === 'object' && !Array.isArray(ms)) {
-          if (ms.battle_state && typeof ms.battle_state === 'string' && ms.battle_state.length > 2) {
-            try { return JSON.parse(ms.battle_state); } catch (e) {}
+          if (typeof ms.battle_state === 'string') {
+            var r4 = parseCachedBs(ms.battle_state);
+            if (r4) return r4;
+          }
+          if (ms.character && typeof ms.character.battle_state === 'string') {
+            var r5 = parseCachedBs(ms.character.battle_state);
+            if (r5) return r5;
+          }
+          if (ms.spectatedCharacter && typeof ms.spectatedCharacter.battle_state === 'string') {
+            var r6 = parseCachedBs(ms.spectatedCharacter.battle_state);
+            if (r6) return r6;
           }
           var ks = Object.keys(ms);
-          for (var ki = 0; ki < ks.length; ki++) {
-            var val = ms[ks[ki]];
-            if (val && typeof val === 'object' && val.battle_state && typeof val.battle_state === 'string' && val.battle_state.length > 2) {
-              try { return JSON.parse(val.battle_state); } catch (e) {}
+          if (ks.length <= 16) {
+            for (var ki = 0; ki < ks.length; ki++) {
+              var val = ms[ks[ki]];
+              if (val && typeof val === 'object' && typeof val.battle_state === 'string') {
+                var r7 = parseCachedBs(val.battle_state);
+                if (r7) return r7;
+              }
             }
           }
         }
@@ -102,8 +151,10 @@ try {
     if (!bs || typeof bs !== 'object') return null;
     var skip = { log: 1, usedOnce: 1, atk: 1, initRolls: 1, riderStrikes: 1, party: 1, allies: 1, players: 1, companions: 1 };
     var found = null;
-    Object.keys(bs).forEach(function (k) {
-      if (skip[k]) return;
+    var ks = Object.keys(bs);
+    for (var i = 0; i < ks.length; i++) {
+      var k = ks[i];
+      if (skip[k]) continue;
       var v = bs[k];
       if (Array.isArray(v) && v.length > 0 && v[0] && typeof v[0] === 'object' &&
           typeof v[0].hp === 'number' && ('alive' in v[0] || typeof v[0].maxHP === 'number' || typeof v[0].maxHp === 'number' || typeof v[0].startHp === 'number')) {
@@ -111,11 +162,10 @@ try {
           found = { key: k, arr: v, activeIndex: bs.activeIndex };
         }
       }
-    });
+    }
     return found;
   }
 
-  // חיפוש חיי יחידה בודדת במקרה שהעדר לא נשמר כמערך מפלצות אלא כשדות נפרדים ב-battle_state
   function findHerdUnitHp(bs, domMx) {
     if (!bs || typeof bs !== 'object') return null;
     var skip = { log: 1, usedOnce: 1, atk: 1, initRolls: 1, riderStrikes: 1, party: 1, allies: 1, players: 1, player: 1, character: 1, hero: 1, companions: 1 };
@@ -156,15 +206,15 @@ try {
     return null;
   }
 
-  function getHpBars() {
+  function getHpBars(needDetails) {
     var bars = document.querySelectorAll('[data-hp]');
     var enemies = [], party = [];
+    if (!bars.length) return { enemies: enemies, party: party, herd: null };
     var baseName = '???';
 
-    bars.forEach(function (el) {
-      var fk = Object.keys(el).find(function (k) {
-        return k.indexOf('__reactFiber$') === 0 || k.indexOf('__reactInternalInstance$') === 0;
-      });
+    for (var bi = 0; bi < bars.length; bi++) {
+      var el = bars[bi];
+      var fk = getFiberKey(el);
       var label = '???', cur = 0, mx = 0;
       if (fk && el[fk]) {
         var f = el[fk];
@@ -178,7 +228,7 @@ try {
       }
       if (mx === 0) {
         var s = el.getAttribute('data-hp');
-        if (s) { var pts = s.split('/'); cur = parseInt(pts[0]) || 0; mx = parseInt(pts[1]) || 0; }
+        if (s) { var pts = s.split('/'); cur = parseInt(pts[0], 10) || 0; mx = parseInt(pts[1], 10) || 0; }
       }
       var tone = el.getAttribute('data-tone');
       if (!tone) {
@@ -187,9 +237,14 @@ try {
       } else {
         party.push({ n: label, hp: cur, mx: mx, a: cur > 0 });
       }
-    });
+    }
 
-    var bs = findBattleState();
+    // כשהמוניטור כבוי או מכווץ – מדלגים על פענוח battle_state
+    if (!needDetails) {
+      return { enemies: enemies, party: party, herd: null };
+    }
+
+    var bs = findBattleState(bars[0]);
     var mobData = findMonsterArray(bs);
     var herd = null;
     var domEnemy = enemies.length === 1 ? enemies[0] : null;
@@ -198,8 +253,15 @@ try {
     if (mobData && mobData.arr.length > MAX_MOBS) {
       var arr = mobData.arr;
       var total = arr.length;
-      var aliveArr = arr.filter(mobAlive);
-      var rem = aliveArr.length;
+      var rem = 0, firstAlive = null, damagedAlive = null;
+      for (var ai = 0; ai < total; ai++) {
+        var mItem = arr[ai];
+        if (mobAlive(mItem)) {
+          rem++;
+          if (!firstAlive) firstAlive = mItem;
+          if (!damagedAlive && mItem.hp < mobMaxHp(mItem)) damagedAlive = mItem;
+        }
+      }
       if (domEnemy && domEnemy.mx > total) {
         rem = domEnemy.hp;
         total = domEnemy.mx;
@@ -208,12 +270,7 @@ try {
       if (typeof mobData.activeIndex === 'number' && arr[mobData.activeIndex] && mobAlive(arr[mobData.activeIndex])) {
         curMob = arr[mobData.activeIndex];
       }
-      if (!curMob) {
-        for (var d = 0; d < aliveArr.length; d++) {
-          if (aliveArr[d].hp < mobMaxHp(aliveArr[d])) { curMob = aliveArr[d]; break; }
-        }
-      }
-      if (!curMob) curMob = aliveArr[0] || arr[0];
+      if (!curMob) curMob = damagedAlive || firstAlive || arr[0];
       herd = {
         name: baseName !== '???' ? baseName : mobData.key,
         rem: rem,
@@ -226,15 +283,16 @@ try {
       enemies = [];
       var bn = baseName !== '???' ? baseName : mobData.key;
       var tot = mobData.arr.length;
-      mobData.arr.forEach(function (m, idx) {
+      for (var mi = 0; mi < tot; mi++) {
+        var mm = mobData.arr[mi];
         enemies.push({
-          n: bn + ' ' + (tot - idx),
-          hp: Math.max(0, m.hp),
-          mx: mobMaxHp(m),
-          a: mobAlive(m),
-          active: idx === mobData.activeIndex
+          n: bn + ' ' + (tot - mi),
+          hp: Math.max(0, mm.hp),
+          mx: mobMaxHp(mm),
+          a: mobAlive(mm),
+          active: mi === mobData.activeIndex
         });
-      });
+      }
     } else if (domEnemy) {
       if (mobData && mobData.arr.length === 1 && domEnemy.mx > 1 && (isHerdLabel || domEnemy.mx !== mobMaxHp(mobData.arr[0]))) {
         var one = mobData.arr[0];
@@ -263,9 +321,9 @@ try {
   }
 
   // ════════════════════════════════════════════════════════════
-  //  v2.8: תצוגת עדר, כפתור רענון דף, זיכרון מיקום ומעקב AFK
+  //  v2.9: אופטימיזציית ביצועים וזמן תגובה בלחיצות
   // ════════════════════════════════════════════════════════════
-  var VERSION = '2.8';
+  var VERSION = '2.9';
   var LS = 'cotkhp_';
   function lsGet(k, d) {
     try { var v = localStorage.getItem(LS + k); return v === null ? d : JSON.parse(v); } catch (e) { return d; }
@@ -281,14 +339,14 @@ try {
   var collapsed = lsGet('collapsed', false);
   var sortMode = lsGet('sort', 'xp');
 
-  // ── CSS ──
+  // ── CSS (בידוד layout למניעת עיכוב ברינדור המשחק) ──
   var styleEl = document.createElement('style');
   styleEl.id = 'cotkhp-style';
   styleEl.textContent = [
     '#mob-hp-overlay{position:fixed;top:8px;left:8px;z-index:99999;background:rgba(10,8,5,.88);',
     'border:1px solid rgba(212,175,55,.4);border-radius:6px;padding:2px 6px 4px;',
     'font-family:system-ui,sans-serif;font-size:11px;color:#e8dcc8;min-width:185px;max-width:255px;',
-    'pointer-events:none;user-select:none;-webkit-user-select:none;box-shadow:0 2px 12px rgba(0,0,0,.5);',
+    'pointer-events:none;user-select:none;-webkit-user-select:none;contain:layout style;',
     'direction:ltr;text-align:left}',
     '#mob-hp-overlay .T{pointer-events:auto;touch-action:none;cursor:move;font-size:11px;',
     'color:rgba(212,175,55,.8);padding:5px 0;display:flex;justify-content:space-between;align-items:center}',
@@ -303,25 +361,25 @@ try {
     '#mob-hp-overlay .R.A{outline:1px solid rgba(212,175,55,.3);outline-offset:1px;border-radius:3px}',
     '#mob-hp-overlay .N{flex:0 0 auto;max-width:74px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px}',
     '#mob-hp-overlay .W{flex:1;height:9px;background:rgba(255,255,255,.08);border-radius:3px;overflow:hidden}',
-    '#mob-hp-overlay .F{height:100%;border-radius:3px;transition:width .15s ease}',
-    '#mob-hp-overlay .hh{background:linear-gradient(90deg,#2d8a4e,#4ade80)}',
-    '#mob-hp-overlay .hm{background:linear-gradient(90deg,#b8860b,#f0c040)}',
-    '#mob-hp-overlay .hl{background:linear-gradient(90deg,#991b1b,#ef4444)}',
+    '#mob-hp-overlay .F{height:100%;border-radius:3px}',
+    '#mob-hp-overlay .hh{background:#34d399}',
+    '#mob-hp-overlay .hm{background:#eab308}',
+    '#mob-hp-overlay .hl{background:#ef4444}',
     '#mob-hp-overlay .hd{background:#333;width:0!important}',
-    '#mob-hp-overlay .hp{background:linear-gradient(90deg,#1d6fa5,#60a5fa)}',
+    '#mob-hp-overlay .hp{background:#3b82f6}',
     '#mob-hp-overlay .V{flex:0 0 auto;font-size:10px;color:#aaa;min-width:52px;text-align:left;font-variant-numeric:tabular-nums}',
     '#mob-hp-overlay .D .N{color:#666;text-decoration:line-through}',
     '#mob-hp-overlay .D .V{color:#555}',
     '#cotkhp-dock{position:fixed;top:8px;left:8px;z-index:100000;display:flex;gap:6px;padding:3px;',
-    'border-radius:24px;background:rgba(0,0,0,.3);touch-action:none;user-select:none;-webkit-user-select:none;cursor:grab}',
-    '#cotkhp-dock .cx-b{width:36px;height:36px;border-radius:50%;background:rgba(10,8,5,.9);',
+    'border-radius:24px;background:rgba(0,0,0,.35);touch-action:none;user-select:none;-webkit-user-select:none;cursor:grab;contain:layout style}',
+    '#cotkhp-dock .cx-b{width:36px;height:36px;border-radius:50%;background:rgba(10,8,5,.92);',
     'border:2px solid #4ade80;display:flex;align-items:center;justify-content:center;font-size:17px;line-height:1}',
-    '#cotkhp-dock .cx-b.off{border-color:rgba(212,175,55,.35);opacity:.45;filter:grayscale(1)}',
+    '#cotkhp-dock .cx-b.off{border-color:rgba(212,175,55,.35);opacity:.45}',
     '#cotkhp-dock .cx-b[data-a=tbl]{border-color:rgba(212,175,55,.6)}',
     '#cotkhp-dock .cx-b[data-a=ref]{border-color:rgba(96,165,250,.75)}',
     '#cotkhp-tbl{position:fixed;left:4px;right:4px;bottom:4px;max-height:72vh;overflow:auto;z-index:100001;',
     'background:rgba(10,8,5,.97);border:1px solid rgba(212,175,55,.5);border-radius:8px;padding:8px;',
-    'font:12px system-ui,sans-serif;color:#e8dcc8;direction:rtl;text-align:right;box-shadow:0 4px 20px rgba(0,0,0,.7)}',
+    'font:12px system-ui,sans-serif;color:#e8dcc8;direction:rtl;text-align:right;contain:layout style}',
     '#cotkhp-tbl .cx-h{display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;font-size:14px}',
     '#cotkhp-tbl .cx-x{padding:2px 10px;cursor:pointer;font-size:16px}',
     '#cotkhp-tbl .cx-c,#cotkhp-ask .cx-c,#cotkhp-edit .cx-c{display:inline-block;padding:6px 12px;margin:6px 0 0 8px;border:1px solid rgba(212,175,55,.4);',
@@ -330,12 +388,12 @@ try {
     '#cotkhp-tbl .cx-n{font-size:10px;color:#999;margin:0 0 6px}',
     '#cotkhp-ask{position:fixed;left:6px;right:6px;bottom:80px;z-index:100003;background:rgba(10,8,5,.97);',
     'border:1px solid #f0c040;border-radius:8px;padding:8px 10px;font:12px/1.5 system-ui,sans-serif;color:#e8dcc8;',
-    'direction:rtl;text-align:right;display:none;box-shadow:0 4px 20px rgba(0,0,0,.7)}',
+    'direction:rtl;text-align:right;display:none}',
     '#cotkhp-ask .cx-t{color:#f0c040;font-size:13px;margin-bottom:2px}',
     '#cotkhp-ask .cx-y,#cotkhp-edit .cx-y{background:rgba(212,175,55,.3);color:#fff}',
     '#cotkhp-edit{position:fixed;left:8px;right:8px;top:18%;z-index:100004;background:rgba(14,11,7,.98);',
     'border:1px solid #f0c040;border-radius:10px;padding:12px;font:13px system-ui,sans-serif;color:#e8dcc8;',
-    'direction:rtl;text-align:right;display:none;box-shadow:0 8px 28px rgba(0,0,0,.85)}',
+    'direction:rtl;text-align:right;display:none}',
     '#cotkhp-edit .cx-t{color:#f0c040;font-size:14px;font-weight:bold;margin-bottom:4px}',
     '#cotkhp-edit .cx-s{font-size:11px;color:#bbb;margin-bottom:8px;line-height:1.4}',
     '#cotkhp-edit .cx-sub2{font-size:11px;color:#999;margin-top:8px}',
@@ -437,6 +495,7 @@ try {
       collapsed = !collapsed;
       lsSet('collapsed', collapsed);
       applyCollapsed();
+      if (!collapsed) scheduleUpd(60);
     }
   });
 
@@ -468,6 +527,7 @@ try {
       lsSet('enabled', enabled);
       applyEnabled();
       if (!enabled) hideMon();
+      else scheduleUpd(60);
       toast(enabled ? 'מוניטור חיים פעיל – יופיע בזמן קרב' : 'מוניטור חיים כבוי – לא יופיע עד שתלחץ שוב', 2200);
     } else if (a === 'tbl') {
       toggleTbl();
@@ -486,6 +546,11 @@ try {
     setPos(dock, parseFloat(dock.style.left) || 0, parseFloat(dock.style.top) || 8);
   }
   window.addEventListener('resize', onResize);
+
+  // ── מתן עדיפות ללחיצות המשתמש: דחיית סריקות רקע בעת מגע ──
+  var lastTouch = 0;
+  function onTouch() { lastTouch = Date.now(); }
+  document.addEventListener('pointerdown', onTouch, { passive: true, capture: true });
 
   // ── עזרי תצוגה ──
   function hc(p) { return p <= 0 ? 'hd' : p <= 25 ? 'hl' : p <= 60 ? 'hm' : 'hh'; }
@@ -526,13 +591,13 @@ try {
     return pad(d.getDate()) + '/' + pad(d.getMonth() + 1) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
   }
 
-  // ── העתקת מצב קרב (לאבחון עדר אם החיים לא זוהו) ──
+  // ── העתקת מצב קרב ──
   function dumpBattleState() {
     var dom = [];
     document.querySelectorAll('[data-hp]').forEach(function (el) {
       dom.push({ hp: el.getAttribute('data-hp'), tone: el.getAttribute('data-tone'), text: (el.textContent || '').trim().slice(0, 80) });
     });
-    var bs = findBattleState();
+    var bs = findBattleState(null);
     var cleanBs = null;
     if (bs && typeof bs === 'object') {
       cleanBs = {};
@@ -574,10 +639,10 @@ try {
       var hb = getBaseName(data.herd.name);
       if (goodName(hb)) { seenN[hb] = 1; names.push(hb); }
     } else {
-      data.enemies.forEach(function (e) {
-        var b = getBaseName(e.n);
+      for (var i = 0; i < data.enemies.length; i++) {
+        var b = getBaseName(data.enemies[i].n);
         if (goodName(b) && !seenN[b]) { seenN[b] = 1; names.push(b); }
-      });
+      }
     }
     var sig = names.join(' + ');
     var now = Date.now();
@@ -778,27 +843,28 @@ try {
     return finalizeRun(run);
   }
 
-  // ── זיהוי הודעת "בזמן שלא היית כאן" ──
-  function findReportRoot() {
-    var snap;
-    try {
-      snap = document.evaluate("//text()[contains(., '" + TITLE + "')]", document.body, null,
-        XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
-    } catch (e) { return null; }
-    for (var i = 0; i < snap.snapshotLength; i++) {
-      var el = snap.snapshotItem(i).parentElement;
-      if (!el || (el.closest && el.closest('[data-cotkhp]'))) continue;
-      for (var up = 0, n = el; n && n !== document.body && up < 8; up++, n = n.parentElement) {
-        var tc = n.textContent || '';
-        if (tc.length > 2500) break;
-        if (/\d/.test(tc) && (XP_RE.test(tc) || GOLD_RE.test(tc))) return n;
-      }
+  // ── זיהוי הודעת "בזמן שלא היית כאן" (בדיקה שקטה כל 3.5 שנ' ובעת חזרה לאפליקציה) ──
+  function findReportContainer(startEl) {
+    for (var up = 0, n = startEl; n && n !== document.body && up < 8; up++, n = n.parentElement) {
+      if (n.getAttribute && n.getAttribute('data-cotkhp')) return null;
+      var tc = n.textContent || '';
+      if (tc.length > 2500) break;
+      if (tc.indexOf(TITLE) !== -1 && /\d/.test(tc) && (XP_RE.test(tc) || GOLD_RE.test(tc))) return n;
     }
     return null;
   }
-  var failTxt = '', failN = 0;
-  function pollAfk() {
-    var root = findReportRoot();
+  function findReportRoot() {
+    try {
+      var res = document.evaluate("//text()[contains(., '" + TITLE + "')]", document.body, null,
+        XPathResult.FIRST_ORDERED_NODE_TYPE, null);
+      var node = res && res.singleNodeValue;
+      if (!node || !node.parentElement) return null;
+      if (node.parentElement.closest && node.parentElement.closest('[data-cotkhp]')) return null;
+      return findReportContainer(node.parentElement);
+    } catch (e) { return null; }
+  }
+  var failTxt = '', failN = 0, activeReportEl = null;
+  function processReportRoot(root) {
     if (!root || root.__cotkhpDone) return;
     var tc = root.textContent || '';
     var txt = (typeof root.innerText === 'string' && root.innerText ? root.innerText : tc).replace(/\u00a0/g, ' ');
@@ -808,9 +874,18 @@ try {
       if (failN === 3) { dbg(txt, 'title found, parse failed'); toast('זוהתה הודעת AFK אבל לא הצלחתי לקרוא אותה – פתח 📊 ← העתק טקסט גולמי', 6000); }
       return;
     }
-    if (!root.__cotkhpFirst) root.__cotkhpFirst = Date.now();
-    if (Date.now() - root.__cotkhpFirst < 2500) return;
+    if (!root.__cotkhpFirst) {
+      root.__cotkhpFirst = Date.now();
+      activeReportEl = root;
+      scheduleAfk(2600);
+      return;
+    }
+    if (Date.now() - root.__cotkhpFirst < 2500) {
+      scheduleAfk(2600 - (Date.now() - root.__cotkhpFirst));
+      return;
+    }
     root.__cotkhpDone = true;
+    activeReportEl = null;
     var res = handleReport(rep, txt);
     if (res === 'saved') {
       toast('נשמר: ' + fmtD(rep.dur) + ' · ' + fmtN(rep.xp) + ' ניסיון · ' + fmtN(rep.gold) + ' זהב' +
@@ -828,7 +903,24 @@ try {
     errShown = true;
     try { toast('שגיאת סקריפט: ' + (e && e.message ? e.message : e), 9000); } catch (x) {}
   }
-  var tmAfk = setInterval(function () { try { pollAfk(); } catch (e) { reportErr(e); } }, 1000);
+
+  var tmAfk = 0, destroyed = false;
+  function scheduleAfk(ms) {
+    if (destroyed) return;
+    clearTimeout(tmAfk);
+    tmAfk = setTimeout(runAfkCheck, ms);
+  }
+  function runAfkCheck() {
+    tmAfk = 0;
+    if (destroyed || document.hidden) return;
+    if (Date.now() - lastTouch < 500) { scheduleAfk(600); return; }
+    try {
+      var root = (activeReportEl && document.body.contains(activeReportEl)) ? activeReportEl : findReportRoot();
+      if (root) processReportRoot(root);
+    } catch (e) { reportErr(e); }
+    scheduleAfk(3500);
+  }
+  scheduleAfk(1800);
 
   // ── טבלת AFK ──
   var tb = document.createElement('div');
@@ -1122,46 +1214,75 @@ try {
   }
   showNextNameAsk();
 
-  // ── לולאת עדכון (250ms) ──
-  var empty = 0, lastHtml = '';
+  // ── לולאת עדכון מסתגלת (600ms בקרב פעיל, 1500ms במנוחה, מושהית ברקע ובמגע) ──
+  var empty = 0, lastHtml = '', tmUpd = 0;
+  function scheduleUpd(ms) {
+    if (destroyed) return;
+    clearTimeout(tmUpd);
+    tmUpd = setTimeout(tickUpd, ms);
+  }
   function upd() {
-    var data = getHpBars();
+    var needDetails = enabled && !collapsed;
+    var data = getHpBars(needDetails);
     var inBattle = data.enemies.length > 0 || data.party.length > 0 || !!data.herd;
     if (!inBattle) {
-      if (++empty >= 8) hideMon();
-      return;
+      if (++empty >= 3) hideMon();
+      return false;
     }
     empty = 0;
     noteBattle(data);
-    if (!enabled) { hideMon(); return; }
-    var html = '';
-    if (data.herd) {
-      var hd = data.herd;
-      html += '<div class="S"><div class="L">' + esc(hd.name) + '</div>';
-      if (hd.unitMax > 0) {
-        html += '<div class="H"><b>' + esc(fmtOne(hd.unitMax)) + ' חיים לאחד</b>, ' + Math.round(hd.rem) + ' מתוך ' + Math.round(hd.total) + '</div>';
-        html += bar({ n: 'חיים לאחד', hp: hd.unitHp, mx: hd.unitMax, a: hd.unitHp > 0, active: true });
-      } else {
-        html += '<div class="H">נותרו <b>' + Math.round(hd.rem) + ' מתוך ' + Math.round(hd.total) + '</b> <span style="opacity:.6">(חיים לאחד לא זוהו)</span></div>';
+    if (!enabled) { hideMon(); return true; }
+    if (!collapsed) {
+      var html = '';
+      if (data.herd) {
+        var hd = data.herd;
+        html += '<div class="S"><div class="L">' + esc(hd.name) + '</div>';
+        if (hd.unitMax > 0) {
+          html += '<div class="H"><b>' + esc(fmtOne(hd.unitMax)) + ' חיים לאחד</b>, ' + Math.round(hd.rem) + ' מתוך ' + Math.round(hd.total) + '</div>';
+          html += bar({ n: 'חיים לאחד', hp: hd.unitHp, mx: hd.unitMax, a: hd.unitHp > 0, active: true });
+        } else {
+          html += '<div class="H">נותרו <b>' + Math.round(hd.rem) + ' מתוך ' + Math.round(hd.total) + '</b> <span style="opacity:.6">(חיים לאחד לא זוהו)</span></div>';
+        }
+        html += bar({ n: 'נותרו', hp: hd.rem, mx: hd.total, a: hd.rem > 0 });
+        html += '</div>';
+      } else if (data.enemies.length > 0) {
+        var alive = 0;
+        for (var i = 0; i < data.enemies.length; i++) {
+          if (data.enemies[i].a && data.enemies[i].hp > 0) alive++;
+        }
+        html += '<div class="S"><div class="L">Enemies (' + alive + '/' + data.enemies.length + ')</div>';
+        for (var j = 0; j < data.enemies.length; j++) html += bar(data.enemies[j]);
+        html += '</div>';
       }
-      html += bar({ n: 'נותרו', hp: hd.rem, mx: hd.total, a: hd.rem > 0 });
-      html += '</div>';
-    } else if (data.enemies.length > 0) {
-      var alive = data.enemies.filter(function (e) { return e.a && e.hp > 0; }).length;
-      html += '<div class="S"><div class="L">Enemies (' + alive + '/' + data.enemies.length + ')</div>';
-      data.enemies.forEach(function (e) { html += bar(e); });
-      html += '</div>';
+      if (data.party.length > 0) {
+        html += '<div class="S"><div class="L">Party</div>';
+        for (var k = 0; k < data.party.length; k++) {
+          data.party[k].party = true;
+          html += bar(data.party[k]);
+        }
+        html += '</div>';
+      }
+      if (html !== lastHtml) { ct.innerHTML = html; lastHtml = html; }
     }
-    if (data.party.length > 0) {
-      html += '<div class="S"><div class="L">Party</div>';
-      data.party.forEach(function (e) { e.party = true; html += bar(e); });
-      html += '</div>';
-    }
-    if (html !== lastHtml) { ct.innerHTML = html; lastHtml = html; }
     showMon();
+    return true;
   }
-  var tm = setInterval(function () { try { upd(); } catch (e) { reportErr(e); } }, 250);
-  try { upd(); } catch (e) { reportErr(e); }
+  function tickUpd() {
+    tmUpd = 0;
+    if (destroyed || document.hidden) return;
+    if (Date.now() - lastTouch < 300) { scheduleUpd(300); return; }
+    var inBattle = false;
+    try { inBattle = upd(); } catch (e) { reportErr(e); }
+    scheduleUpd(inBattle && enabled && !collapsed ? 600 : 1500);
+  }
+  function onVis() {
+    if (!document.hidden) {
+      scheduleUpd(250);
+      scheduleAfk(1200);
+    }
+  }
+  document.addEventListener('visibilitychange', onVis);
+  tickUpd();
 
   // ── API ──
   window.__mobHpOverlay = {
@@ -1172,10 +1293,13 @@ try {
     nameq: function () { return lsGet('nameq', []); },
     groups: groups,
     destroy: function () {
-      clearInterval(tm);
-      clearInterval(tmAfk);
+      destroyed = true;
+      clearTimeout(tmUpd);
+      clearTimeout(tmAfk);
       clearTimeout(ttT);
       window.removeEventListener('resize', onResize);
+      document.removeEventListener('pointerdown', onTouch, true);
+      document.removeEventListener('visibilitychange', onVis);
       [o, dock, tb, tt, ask, edit, styleEl].forEach(function (n) { if (n && n.remove) n.remove(); });
       delete window.__mobHpOverlay;
     }
@@ -1186,7 +1310,7 @@ try {
     var b = document.createElement('div');
     b.setAttribute('data-cotkhp', '1');
     b.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:2147483647;background:#7f1d1d;color:#fff;font:12px/1.4 sans-serif;padding:6px 10px;direction:ltr;word-break:break-all';
-    b.textContent = 'COTK HP v2.8 load error: ' + (err && err.message ? err.message : err);
+    b.textContent = 'COTK HP v2.9 load error: ' + (err && err.message ? err.message : err);
     (document.body || document.documentElement).appendChild(b);
   } catch (e2) {}
 }
