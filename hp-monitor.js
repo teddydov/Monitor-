@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         COTK HP Monitor (Mobile)
 // @namespace    playcotk-hp-monitor
-// @version      3.1
-// @description  מוניטור חיים צף (אולטרה-מהיר ללא XPath) + תצוגת עדר + הפרדת דרגות קרב (רגיל/סיוט/גיהנום) + רענון דף + מעקב AFK
+// @version      3.2
+// @description  מוניטור חיים צף (מהיר) + תיקון זיהוי אויב בודד/עדר ומספרים + הפרדת דרגות (רגיל/סיוט/גיהנום) + רענון + AFK
 // @match        https://www.playcotk.com/*
 // @match        https://playcotk.com/*
 // @run-at       document-idle
@@ -14,6 +14,7 @@ try {
   if (window.__mobHpOverlay) window.__mobHpOverlay.destroy();
 
   var MAX_MOBS = 8;
+  var MAX_HERD_COUNT = 5000;
   var cachedFiberKey = null;
   var lastBsRaw = '';
   var lastBsLen = 0;
@@ -26,8 +27,8 @@ try {
   var DIFF_NIGHT = 'סיוט';
   var DIFF_NORM = 'רגיל';
   var DIFF_SUFFIX_RE = /\s*\((רגיל|סיוט|גיהנום)\)\s*$/;
-  var HELL_BADGE_RE = /(?:גיהנום|hell)\s*(?:פי|x|×)\s*\d|(?:פי|x|×)\s*[\d.]+\s*(?:גיהנום|hell)/i;
-  var NIGHT_BADGE_RE = /(?:סיוט|nightmare)\s*(?:פי|x|×)\s*\d|(?:פי|x|×)\s*[\d.]+\s*(?:סיוט|nightmare)/i;
+  var HELL_BADGE_RE = /(?:גיהנום|hell)[\s\u200e\u200f\u00a0·•\-]*(?:פי|x|×)[\s\u200e\u200f\u00a0]*\d|(?:פי|x|×)[\s\u200e\u200f\u00a0]*[\d.]+[\s\u200e\u200f\u00a0·•\-]*(?:גיהנום|hell)/i;
+  var NIGHT_BADGE_RE = /(?:סיוט|nightmare)[\s\u200e\u200f\u00a0·•\-]*(?:פי|x|×)[\s\u200e\u200f\u00a0]*\d|(?:פי|x|×)[\s\u200e\u200f\u00a0]*[\d.]+[\s\u200e\u200f\u00a0·•\-]*(?:סיוט|nightmare)/i;
 
   var diffCacheKey = '';
   var diffCacheVal = DIFF_NORM;
@@ -53,17 +54,28 @@ try {
     return '';
   }
 
-  // סריקת אבות מקומית מהירה מ-[data-hp] בלבד – רצה פעם אחת בתחילת קרב / שינוי אויב
+  function matchDiffInText(tc) {
+    if (!tc) return '';
+    if (tc.indexOf('פי') === -1 && tc.indexOf('×') === -1 && tc.indexOf('x') === -1 && tc.indexOf('X') === -1) return '';
+    if (HELL_BADGE_RE.test(tc)) return DIFF_HELL;
+    if (NIGHT_BADGE_RE.test(tc)) return DIFF_NIGHT;
+    return '';
+  }
+
+  // סריקת דרגה מהירה (רצה פעם אחת בתחילת קרב / שינוי אויב, ללא XPath וללא Reflow)
   function scanDifficultyNearBar(firstBar) {
     var n = firstBar;
-    for (var up = 0; n && n !== document.body && up < 9; up++, n = n.parentElement) {
+    for (var up = 0; n && n !== document.body && up < 14; up++, n = n.parentElement) {
       if (n.getAttribute && n.getAttribute('data-cotkhp')) continue;
       var tc = n.textContent || '';
-      if (tc.length > 16000) break;
-      if (tc.indexOf('פי') !== -1 || tc.indexOf('×') !== -1 || tc.indexOf('x') !== -1 || tc.indexOf('X') !== -1) {
-        if (HELL_BADGE_RE.test(tc)) return DIFF_HELL;
-        if (NIGHT_BADGE_RE.test(tc)) return DIFF_NIGHT;
-      }
+      if (tc.length > 60000) break;
+      var hit = matchDiffInText(tc);
+      if (hit) return hit;
+    }
+    var appRoot = document.getElementById('root') || document.getElementById('app') || document.body;
+    if (appRoot) {
+      var rootHit = matchDiffInText(appRoot.textContent || '');
+      if (rootHit) return rootHit;
     }
     return DIFF_NORM;
   }
@@ -370,8 +382,11 @@ try {
     var mobData = findMonsterArray(bs);
     var herd = null;
     var isHerdLabel = !!(domEnemy && /עדר|horde|swarm|pack/i.test(domEnemy.n));
+    var hasGroupSlash = !!(domEnemy && /\d+\/\d+/.test(domEnemy.n));
+    var domIsCountBar = !!(domEnemy && domEnemy.mx > 1 && domEnemy.mx <= MAX_HERD_COUNT);
+    var domIsSingleHpBar = !!(domEnemy && !isHerdLabel && !hasGroupSlash && domEnemy.mx > MAX_HERD_COUNT);
 
-    if (mobData && mobData.arr.length > MAX_MOBS) {
+    if (mobData && mobData.arr.length > MAX_MOBS && !domIsSingleHpBar) {
       var arr = mobData.arr;
       var total = arr.length;
       var rem = 0, firstAlive = null, damagedAlive = null;
@@ -383,7 +398,7 @@ try {
           if (!damagedAlive && mItem.hp < mobMaxHp(mItem)) damagedAlive = mItem;
         }
       }
-      if (domEnemy && domEnemy.mx > total) {
+      if (domIsCountBar && domEnemy.mx > total) {
         rem = domEnemy.hp;
         total = domEnemy.mx;
       }
@@ -400,7 +415,8 @@ try {
         unitMax: curMob ? mobMaxHp(curMob) : 0
       };
       enemies = [];
-    } else if (mobData && mobData.arr.length > 1 && mobData.arr.length <= MAX_MOBS) {
+    } else if (mobData && mobData.arr.length > 1 && mobData.arr.length <= MAX_MOBS &&
+               (!domEnemy || hasGroupSlash || Math.abs(domEnemy.mx - mobMaxHp(mobData.arr[0])) <= 2)) {
       enemies = [];
       var bn = baseName !== '???' ? baseName : mobData.key;
       var tot = mobData.arr.length;
@@ -414,8 +430,8 @@ try {
           active: mi === mobData.activeIndex
         });
       }
-    } else if (domEnemy) {
-      if (mobData && mobData.arr.length === 1 && domEnemy.mx > 1 && (isHerdLabel || domEnemy.mx !== mobMaxHp(mobData.arr[0]))) {
+    } else if (domEnemy && isHerdLabel && domIsCountBar) {
+      if (mobData && mobData.arr.length === 1) {
         var one = mobData.arr[0];
         herd = {
           name: baseName !== '???' ? baseName : mobData.key,
@@ -425,7 +441,7 @@ try {
           unitMax: mobMaxHp(one)
         };
         enemies = [];
-      } else if (isHerdLabel) {
+      } else {
         var u = findHerdUnitHp(bs, domEnemy.mx);
         herd = {
           name: baseName !== '???' ? baseName : domEnemy.n,
@@ -447,9 +463,9 @@ try {
   }
 
   // ════════════════════════════════════════════════════════════
-  //  v3.1: אפס XPath, אפס Reflow, קאש מסלול Fiber וזיהוי דרגות מהיר
+  //  v3.2: תיקון זיהוי אויב בודד מול עדר, תצוגת מיליונים וזיהוי דרגת קרב
   // ════════════════════════════════════════════════════════════
-  var VERSION = '3.1';
+  var VERSION = '3.2';
   var LS = 'cotkhp_';
   function lsGet(k, d) {
     try { var v = localStorage.getItem(LS + k); return v === null ? d : JSON.parse(v); } catch (e) { return d; }
@@ -704,6 +720,8 @@ try {
     return String(n);
   }
   function fmt(h, m) {
+    if (m >= 1e9) return (h / 1e9).toFixed(2) + 'B/' + (m / 1e9).toFixed(2) + 'B';
+    if (m >= 1e6) return (h / 1e6).toFixed(2) + 'M/' + (m / 1e6).toFixed(2) + 'M';
     if (m >= 10000) return (h / 1000).toFixed(1) + 'k/' + (m / 1000).toFixed(1) + 'k';
     return Math.round(h) + '/' + Math.round(m);
   }
@@ -1527,7 +1545,7 @@ try {
     var b = document.createElement('div');
     b.setAttribute('data-cotkhp', '1');
     b.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:2147483647;background:#7f1d1d;color:#fff;font:12px/1.4 sans-serif;padding:6px 10px;direction:ltr;word-break:break-all';
-    b.textContent = 'COTK HP v3.1 load error: ' + (err && err.message ? err.message : err);
+    b.textContent = 'COTK HP v3.2 load error: ' + (err && err.message ? err.message : err);
     (document.body || document.documentElement).appendChild(b);
   } catch (e2) {}
 }
