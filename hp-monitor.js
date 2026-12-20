@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         COTK HP Monitor (Mobile)
 // @namespace    playcotk-hp-monitor
-// @version      3.7
-// @description  מוניטור חיים צף + תיקון מסלול לחיצות אוטומטי (זיהוי גם כפתורי div/React ולחיצה אמינה) + סינון דרגות + משתמשים + AFK
+// @version      3.8
+// @description  מוניטור חיים צף + המשך מסלול לחיצות אוטומטי גם אחרי טעינת קרב חדש + סינון דרגות + משתמשים + AFK
 // @match        https://www.playcotk.com/*
 // @match        https://playcotk.com/*
 // @run-at       document-idle
@@ -597,9 +597,9 @@ try {
   }
 
   // ════════════════════════════════════════════════════════════
-  //  v3.7: תיקון מסלול לחיצות אוטומטי (זיהוי כפתורים גמיש, לחיצת DOM+React ישירה, תיקון CSS ואבחון חי)
+  //  v3.8: שמירת מצב מסלול הלחיצות בין טעינות קרב (המשך אוטומטי במסך 2) + סריקת כפתורים מלאה
   // ════════════════════════════════════════════════════════════
-  var VERSION = '3.7';
+  var VERSION = '3.8';
   var LS = 'cotkhp_';
   function lsGet(k, d) {
     try { var v = localStorage.getItem(LS + k); return v === null ? d : JSON.parse(v); } catch (e) { return d; }
@@ -1461,6 +1461,7 @@ try {
           accOpen = false;
           accEl.style.display = 'none';
           toast('פותח משתמש חדש: ' + name + '...', 3000);
+          if (autoRun) stopAuto('החלפת משתמש');
           window.CotkAccounts.addAccount(name);
         }
       });
@@ -1493,6 +1494,7 @@ try {
         delAccArmAt = 0;
         var st3 = getAccState();
         var deletingActive = !!(st3 && st3.activeId === v);
+        if (deletingActive && autoRun) stopAuto('מחיקת משתמש');
         window.CotkAccounts.deleteAccount(v);
         if (deletingActive) {
           accOpen = false;
@@ -1522,11 +1524,12 @@ try {
       accOpen = false;
       accEl.style.display = 'none';
       toast('עובר אל ' + (targetName || 'המשתמש') + '...', 3000);
+      if (autoRun) stopAuto('החלפת משתמש');
       window.CotkAccounts.switchAccount(v);
     }
   });
 
-  // ── מסלול לחיצות קבוע: מסך ניצחון (המתנה להופעה מלאה) ← "אוטומט" ← "×1" ← קרב ← חזרה ──
+  // ── מסלול לחיצות קבוע: מסך ניצחון (המתנה להופעה מלאה) ← "אוטומט" ← "×1" ← קרב ← חזרה (שורד טעינת דף) ──
   var autoEl = document.createElement('div');
   autoEl.id = 'cotkhp-auto';
   autoEl.setAttribute('data-cotkhp', '1');
@@ -1539,6 +1542,7 @@ try {
   document.body.appendChild(autoBadge);
   var autoBadgeTxt = autoBadge.querySelector('#cotkhp-ab-txt');
 
+  var AUTO_RESUME_TTL = 180000; // המשך אוטומטי אחרי טעינת קרב עד 3 דקות מהפעילות האחרונה
   var autoOpen = false;
   var autoRun = false;
   var autoTm = 0;
@@ -1558,6 +1562,22 @@ try {
   var lastClickedVicSig = '';
   var sawVictoryGone = true;
   var autoTapAttempts = 0;
+  var lastAutoSaveAt = 0;
+
+  function saveAutoPersist(force) {
+    var now = Date.now();
+    if (!force && now - lastAutoSaveAt < 4000) return;
+    lastAutoSaveAt = now;
+    lsSet('autostate', {
+      run: !!autoRun,
+      state: autoState,
+      cycles: autoCycles,
+      lastVic: lastClickedVicSig,
+      sawGone: !!sawVictoryGone,
+      phaseAt: autoPhaseAt,
+      hb: now
+    });
+  }
 
   function setScreenAwake(on) {
     try {
@@ -1617,7 +1637,7 @@ try {
     return isVisibleClickable(el) ? el : null;
   }
 
-  // אוסף את כל הכפתורים האמיתיים (כולל <div> ו-<span> עם onClick של React, לא רק <button>)
+  // אוסף את כל הכפתורים בדף (ללא חיתוך של כפתורים בתחתית ה-DOM)
   function getCandidateButtons() {
     var seen = [];
     var out = [];
@@ -1633,11 +1653,13 @@ try {
 
     // השלמה לאלמנטים מעוצבים (div/span) של React עם טקסט קצר של כפתור
     var extras = document.querySelectorAll('div, span');
-    var maxScan = Math.min(extras.length, 450);
+    var maxScan = Math.min(extras.length, 2500);
     for (var j = 0; j < maxScan; j++) {
       var nd = extras[j];
-      if (!nd || (nd.closest && nd.closest('[data-cotkhp]'))) continue;
-      if (nd.children && nd.children.length > 4) continue;
+      if (!nd || nd.childElementCount > 4) continue;
+      if (nd.closest && nd.closest('[data-cotkhp]')) continue;
+      var rawTc = nd.textContent;
+      if (!rawTc || rawTc.length > 32) continue;
       var txt = normBtnTxt(nd);
       if (!txt || txt.length > 22) continue;
       if (/^(?:אוטומט|auto|ביטול|cancel|הילחם שוב|afk)$/i.test(txt) ||
@@ -1664,7 +1686,7 @@ try {
     } catch (e) {}
   }
 
-  // לחיצה אמינה: קודם DOM click + אירועי עכבר/מגע (מדויק ב-100% ב-React), ורק כגיבוי או בניסיון חוזר גם מגע אנדרואיד
+  // לחיצה אמינה: DOM click + אירועי עכבר/מגע (מדויק ב-React), עם גיבוי מגע אנדרואיד בניסיון חוזר
   function performTap(el, useNativeFallback) {
     if (!el || !isVisibleClickable(el)) return false;
     var r = el.getBoundingClientRect();
@@ -1701,7 +1723,6 @@ try {
       }
     } catch (e5) {}
 
-    // גיבוי ישיר ל-onClick של React Fiber אם מסיבה כלשהי DOM click לא הופעל
     if (!clicked) {
       try {
         var fk = getFiberKey(el);
@@ -1754,7 +1775,7 @@ try {
     };
   }
 
-  // איתור מסך בחירת מספר קרבות אוטומטיים (מסך 2): "ביטול" + "×1" / "×5" / "×60" (תומך בכל סימני הכפל)
+  // איתור מסך בחירת מספר קרבות אוטומטיים (מסך 2): "ביטול" + "×1" / "×5" / "×60"
   function findCountPickerBtn(mult) {
     var btns = getCandidateButtons();
     var hasCancel = false;
@@ -1783,9 +1804,10 @@ try {
       var t = normBtnTxt(btns[i]);
       if (!/הילחם שוב|חזור|אסוף|נסה שוב|אישור|ok|retry|return/i.test(t)) continue;
       var p = btns[i].parentElement;
-      for (var up = 0, n = p; n && n !== document.body && up < 6; up++, n = n.parentElement) {
+      for (var up = 0, n = p; n && n !== document.body && up < 5; up++, n = n.parentElement) {
         var tc = n.textContent || '';
-        if (tc.length > 2500) break;
+        if (tc.length > 1500) break;
+        if (/שידור/.test(tc)) continue;
         if (/(?:^|\s)(?:תבוסה!?|הובסת!?|defeat!?)(?:\s|$)/i.test(tc) && !/ניצחון|victory/i.test(tc)) return true;
       }
     }
@@ -1814,6 +1836,7 @@ try {
       autoRun: autoRun,
       autoState: autoState,
       autoStatus: autoStatus,
+      savedState: lsGet('autostate', null),
       mult: autoCfg.mult,
       victoryFound: !!vic,
       victoryReady: !!(vic && vic.ready),
@@ -1890,7 +1913,7 @@ try {
       h += '<span class="cx-go" data-a="astart">\u25B6 הפעל מסלול עכשיו</span>';
     }
     h += '<span class="cx-opt" data-a="adbg">העתק אבחון</span></div>';
-    h += '<div class="cx-note">במסך הניצחון הסקריפט מוודא שהניצחון, זמן הקרב, השלל וכל הכפתורים הופיעו והתייצבו, ממתין את זמן ההשהיה שבחרת ורק אז לוחץ. עצירה מהירה בכל רגע בלחיצה על \u23F9 בסרגל העליון או בבאנר.</div>';
+    h += '<div class="cx-note">המסלול ממשיך אוטומטית גם כשהמשחק טוען קרב חדש. במסך הניצחון הוא מוודא שהכל הופיע והתייצב ורק אז לוחץ. עצירה מהירה בכל רגע בלחיצה על \u23F9 או על "עצור".</div>';
     autoEl.innerHTML = h;
   }
 
@@ -1922,6 +1945,7 @@ try {
     sawVictoryGone = true;
     autoTapAttempts = 0;
     autoPhaseAt = Date.now();
+    saveAutoPersist(true);
     if (autoCfg.keepAwake) setScreenAwake(true);
     updateAutoUi();
     toast('מסלול הלחיצות הופעל (אוטומט ← ×' + autoCfg.mult + ')', 2400);
@@ -1935,15 +1959,40 @@ try {
     autoTm = 0;
     autoState = 'idle';
     autoStatus = reason ? ('נעצר (' + reason + ')') : 'כבוי';
+    saveAutoPersist(true);
     setScreenAwake(false);
     updateAutoUi();
     if (wasRunning && reason) toast('מסלול הלחיצות נעצר: ' + reason, 3200);
+  }
+
+  // המשך אוטומטי אם הדף נטען מחדש / הוזרק מחדש באמצע מסלול פעיל (למשל במעבר ממסך 1 למסך 2)
+  function resumeAutoIfNeeded() {
+    var saved = lsGet('autostate', null);
+    if (!saved || !saved.run) return;
+    var age = Date.now() - (saved.hb || 0);
+    if (age < 0 || age > AUTO_RESUME_TTL) {
+      lsSet('autostate', { run: false, hb: Date.now() });
+      return;
+    }
+    autoRun = true;
+    autoCycles = saved.cycles || 0;
+    autoState = saved.state || 'scan';
+    lastClickedVicSig = saved.lastVic || '';
+    sawVictoryGone = saved.sawGone !== false;
+    autoPhaseAt = saved.phaseAt || Date.now();
+    autoStatus = 'ממשיך אחרי טעינת קרב...';
+    saveAutoPersist(true);
+    if (autoCfg.keepAwake) setScreenAwake(true);
+    updateAutoUi();
+    scheduleAuto(350);
   }
 
   function stepAuto() {
     autoTm = 0;
     if (!autoRun || destroyed) return;
     if (document.hidden) { scheduleAuto(1000); return; }
+
+    saveAutoPersist(false);
 
     if (editCfg || tblOpen || accOpen) {
       autoStatus = 'מושהה (תפריט פתוח)';
@@ -1970,21 +2019,28 @@ try {
           autoPhaseAt = now;
           autoTapAttempts = 0;
           autoStatus = 'מסך 2: מזהה ×' + autoCfg.mult + '...';
+          saveAutoPersist(true);
           updateAutoUi();
           scheduleAuto(400 + Math.round(Math.random() * 160));
           return;
         }
         if (now - autoPhaseAt >= 360) {
           var useNative2 = autoTapAttempts > 0;
+          // שומרים מצב לפני הלחיצה למקרה שהלחיצה טוענת דף חדש מיד
+          autoCycles++;
+          autoState = 'after_count';
+          autoPhaseAt = now;
+          autoTapAttempts++;
+          saveAutoPersist(true);
           if (performTap(countBtn, useNative2)) {
-            autoCycles++;
-            autoState = 'after_count';
-            autoPhaseAt = now;
-            autoTapAttempts++;
             autoStatus = 'נלחץ ×' + autoCfg.mult + ' – מתחיל קרב #' + autoCycles;
             updateAutoUi();
             scheduleAuto(850);
             return;
+          } else {
+            autoCycles = Math.max(0, autoCycles - 1);
+            autoState = 'ready_count';
+            saveAutoPersist(true);
           }
         }
         scheduleAuto(300);
@@ -1994,6 +2050,7 @@ try {
           autoState = 'ready_count';
           autoPhaseAt = now - 400;
           autoCycles = Math.max(0, autoCycles - 1);
+          saveAutoPersist(true);
         }
         scheduleAuto(450);
         return;
@@ -2012,6 +2069,7 @@ try {
       }
       vicStableText = '';
       vicStableSince = 0;
+      saveAutoPersist(true);
       updateAutoUi();
       scheduleAuto(700);
       return;
@@ -2028,7 +2086,10 @@ try {
       } else if (autoState === 'in_battle_last') {
         autoStatus = 'קרב אחרון (' + autoCycles + '/' + autoCfg.limit + ')...';
       } else {
-        autoState = 'in_battle';
+        if (autoState !== 'in_battle') {
+          autoState = 'in_battle';
+          saveAutoPersist(true);
+        }
         autoStatus = 'בקרב – ממתין למסך ניצחון...';
       }
       updateAutoUi();
@@ -2053,9 +2114,9 @@ try {
         scheduleAuto(400);
         return;
       }
-      // אם מסך הניצחון לא נסגר אחרי 2.8 שנ׳ – ננסה ללחוץ שוב (עם גיבוי מגע טבעי)
       autoState = 'scan';
       sawVictoryGone = true;
+      saveAutoPersist(true);
     }
 
     if (!sawVictoryGone && vic.sig === lastClickedVicSig) {
@@ -2094,18 +2155,23 @@ try {
     }
 
     var useNative1 = autoTapAttempts > 0;
+    // שומרים מצב לפני הלחיצה על "אוטומט" כי מיד אחריה המשחק טוען את הקרב החדש
+    lastClickedVicSig = vic.sig;
+    sawVictoryGone = false;
+    autoState = 'after_auto';
+    autoPhaseAt = now;
+    autoTapAttempts++;
+    vicStableText = '';
+    vicStableSince = 0;
+    saveAutoPersist(true);
     if (performTap(vic.btn, useNative1)) {
-      lastClickedVicSig = vic.sig;
-      sawVictoryGone = false;
-      autoState = 'after_auto';
-      autoPhaseAt = now;
-      autoTapAttempts++;
-      vicStableText = '';
-      vicStableSince = 0;
       autoStatus = 'נלחץ אוטומט – ממתין ל-×' + autoCfg.mult + '...';
       updateAutoUi();
       scheduleAuto(500);
     } else {
+      autoState = 'scan';
+      sawVictoryGone = true;
+      saveAutoPersist(true);
       scheduleAuto(500);
     }
   }
@@ -2582,6 +2648,7 @@ try {
   document.addEventListener('visibilitychange', onVis);
   window.addEventListener('focus', onFocus);
   tickUpd();
+  resumeAutoIfNeeded();
 
   // ── API ──
   window.__mobHpOverlay = {
@@ -2615,7 +2682,7 @@ try {
     var b = document.createElement('div');
     b.setAttribute('data-cotkhp', '1');
     b.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:2147483647;background:#7f1d1d;color:#fff;font:12px/1.4 sans-serif;padding:6px 10px;direction:ltr;word-break:break-all';
-    b.textContent = 'COTK HP v3.7 load error: ' + (err && err.message ? err.message : err);
+    b.textContent = 'COTK HP v3.8 load error: ' + (err && err.message ? err.message : err);
     (document.body || document.documentElement).appendChild(b);
   } catch (e2) {}
 }
