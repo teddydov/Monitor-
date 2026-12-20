@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         COTK HP Monitor (Mobile)
 // @namespace    playcotk-hp-monitor
-// @version      3.2
-// @description  מוניטור חיים צף (מהיר) + תיקון זיהוי אויב בודד/עדר ומספרים + הפרדת דרגות (רגיל/סיוט/גיהנום) + רענון + AFK
+// @version      3.3
+// @description  מוניטור חיים צף (מהיר) + תיקון זיהוי ושמירת AFK + תצוגת עדר + הפרדת דרגות (רגיל/סיוט/גיהנום) + רענון
 // @match        https://www.playcotk.com/*
 // @match        https://playcotk.com/*
 // @run-at       document-idle
@@ -463,9 +463,9 @@ try {
   }
 
   // ════════════════════════════════════════════════════════════
-  //  v3.2: תיקון זיהוי אויב בודד מול עדר, תצוגת מיליונים וזיהוי דרגת קרב
+  //  v3.3: תיקון זיהוי ושמירת הודעות AFK (תמיכה ב-Portals ועומק DOM מלא + טיימר מדויק)
   // ════════════════════════════════════════════════════════════
-  var VERSION = '3.2';
+  var VERSION = '3.3';
   var LS = 'cotkhp_';
   function lsGet(k, d) {
     try { var v = localStorage.getItem(LS + k); return v === null ? d : JSON.parse(v); } catch (e) { return d; }
@@ -773,9 +773,11 @@ try {
         }
       });
     }
+    var afkEl = findReportRoot();
     return JSON.stringify({
       version: VERSION,
       detectedDiff: getBattleDifficulty(first, bs, 'dump', true),
+      afkFound: !!afkEl,
       battle: battle,
       dom: dom,
       battleState: cleanBs
@@ -1044,53 +1046,62 @@ try {
     return finalizeRun(run);
   }
 
-  // ── זיהוי הודעת "בזמן שלא היית כאן" – ללא XPath (רץ רק במנוחה או בחזרה לאפליקציה) ──
+  // ── זיהוי הודעת "בזמן שלא היית כאן" – ללא XPath, תומך ב-Portals ובכל עומק DOM ──
   function findReportRoot() {
-    var appRoot = document.getElementById('root') || document.getElementById('app') || document.body;
-    var full = appRoot.textContent || '';
-    if (full.indexOf(TITLE) === -1) return null;
-    // הגענו לכאן רק כשההודעה באמת מופיעה על המסך – יורדים רק בענף שמכיל את הכותרת
-    var best = null;
+    var best = null, bestLen = 1e9;
     function descend(el, depth) {
-      if (!el || depth > 14) return;
+      if (!el || depth > 50) return;
+      var tag = el.tagName;
+      if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'SVG') return;
       if (el.getAttribute && el.getAttribute('data-cotkhp')) return;
       var tc = el.textContent || '';
       if (tc.indexOf(TITLE) === -1) return;
-      if (tc.length <= 2500 && /\d/.test(tc) && (XP_RE.test(tc) || GOLD_RE.test(tc))) {
+      if (!el.__cotkhpDone && tc.length <= 4500 && tc.length < bestLen && /\d/.test(tc) && (XP_RE.test(tc) || GOLD_RE.test(tc))) {
         best = el;
+        bestLen = tc.length;
       }
       var ch = el.children;
+      if (!ch || !ch.length) return;
       for (var i = 0; i < ch.length; i++) {
         descend(ch[i], depth + 1);
       }
     }
-    descend(appRoot, 0);
+    var top = document.body ? document.body.children : [];
+    for (var t = 0; t < top.length; t++) {
+      descend(top[t], 0);
+    }
     return best;
   }
 
-  var failTxt = '', failN = 0, activeReportEl = null;
+  var failTxt = '', failN = 0, activeReportEl = null, pendingSig = '', pendingFirstAt = 0;
   function processReportRoot(root) {
-    if (!root || root.__cotkhpDone) return;
+    if (!root || root.__cotkhpDone) return 0;
     var tc = root.textContent || '';
     var txt = (typeof root.innerText === 'string' && root.innerText ? root.innerText : tc).replace(/\u00a0/g, ' ');
     var rep = parseReport(txt);
     if (rep.dur <= 0 || (rep.xp === null && rep.gold === null)) {
       if (txt === failTxt) failN++; else { failTxt = txt; failN = 1; }
       if (failN === 3) { dbg(txt, 'title found, parse failed'); toast('זוהתה הודעת AFK אבל לא הצלחתי לקרוא אותה – פתח 📊 ← העתק טקסט גולמי', 6000); }
-      return;
+      return 1200;
     }
-    if (!root.__cotkhpFirst) {
-      root.__cotkhpFirst = Date.now();
+    var sig = rep.dur + '|' + (rep.xp || 0) + '|' + (rep.gold || 0);
+    var now = Date.now();
+    if (sig !== pendingSig) {
+      pendingSig = sig;
+      pendingFirstAt = now;
       activeReportEl = root;
-      scheduleAfk(2600);
-      return;
+      scheduleUpd(80);
+      return 1500;
     }
-    if (Date.now() - root.__cotkhpFirst < 2500) {
-      scheduleAfk(2600 - (Date.now() - root.__cotkhpFirst));
-      return;
+    var left = 1400 - (now - pendingFirstAt);
+    if (left > 0) {
+      activeReportEl = root;
+      return left + 100;
     }
     root.__cotkhpDone = true;
     activeReportEl = null;
+    pendingSig = '';
+    pendingFirstAt = 0;
     var res = handleReport(rep, txt);
     if (res === 'saved') {
       var savedSrc = aliasOf(battle.sig);
@@ -1102,6 +1113,7 @@ try {
     } else if (res === 'name') {
       showNextNameAsk();
     }
+    return 0;
   }
   var errShown = false;
   function reportErr(e) {
@@ -1111,26 +1123,32 @@ try {
   }
 
   var tmAfk = 0, destroyed = false;
-  function scheduleAfk(ms) {
+  function scheduleAfk(ms, immediate) {
     if (destroyed) return;
     clearTimeout(tmAfk);
-    tmAfk = setTimeout(runAfkCheck, ms);
+    tmAfk = setTimeout(function () { runAfkCheck(!!immediate); }, ms);
   }
-  function runAfkCheck() {
+  function runAfkCheck(immediate) {
     tmAfk = 0;
     if (destroyed || document.hidden) return;
-    // בזמן לחיצות פעילות – דוחים כדי לא להפריע בכלל
-    if (!activeReportEl && Date.now() - lastTouch < 2500) {
-      scheduleAfk(2500);
+    // בזמן לחיצות פעילות – דוחים מעט רק כשאין הודעת AFK שממתינה לשמירה
+    if (!immediate && !activeReportEl && Date.now() - lastTouch < 1200) {
+      scheduleAfk(1300, false);
       return;
     }
+    var nextMs = 3000;
     try {
-      var root = (activeReportEl && document.body.contains(activeReportEl)) ? activeReportEl : findReportRoot();
-      if (root) processReportRoot(root);
+      var root = (activeReportEl && document.body.contains(activeReportEl) && !activeReportEl.__cotkhpDone) ? activeReportEl : findReportRoot();
+      if (root) {
+        var waitMs = processReportRoot(root);
+        if (waitMs > 0) nextMs = waitMs;
+      } else {
+        activeReportEl = null;
+      }
     } catch (e) { reportErr(e); }
-    scheduleAfk(8000);
+    scheduleAfk(nextMs, false);
   }
-  scheduleAfk(2000);
+  scheduleAfk(1500, true);
 
   // ── טבלת AFK ──
   var tb = document.createElement('div');
@@ -1215,7 +1233,10 @@ try {
   function toggleTbl() {
     tblOpen = !tblOpen;
     tb.style.display = tblOpen ? 'block' : 'none';
-    if (tblOpen) renderTbl();
+    if (tblOpen) {
+      renderTbl();
+      scheduleAfk(120, true);
+    }
   }
   function copyText(t) {
     var ok = false;
@@ -1506,12 +1527,12 @@ try {
   }
   function onVis() {
     if (!document.hidden) {
-      scheduleUpd(300);
-      scheduleAfk(1200);
+      scheduleUpd(250);
+      scheduleAfk(600, true);
     }
   }
   function onFocus() {
-    scheduleAfk(1200);
+    scheduleAfk(600, true);
   }
   document.addEventListener('visibilitychange', onVis);
   window.addEventListener('focus', onFocus);
@@ -1545,7 +1566,7 @@ try {
     var b = document.createElement('div');
     b.setAttribute('data-cotkhp', '1');
     b.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:2147483647;background:#7f1d1d;color:#fff;font:12px/1.4 sans-serif;padding:6px 10px;direction:ltr;word-break:break-all';
-    b.textContent = 'COTK HP v3.2 load error: ' + (err && err.message ? err.message : err);
+    b.textContent = 'COTK HP v3.3 load error: ' + (err && err.message ? err.message : err);
     (document.body || document.documentElement).appendChild(b);
   } catch (e2) {}
 }
