@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         COTK HP Monitor (Mobile)
 // @namespace    playcotk-hp-monitor
-// @version      3.8
-// @description  מוניטור חיים צף + המשך מסלול לחיצות אוטומטי גם אחרי טעינת קרב חדש + סינון דרגות + משתמשים + AFK
+// @version      3.9
+// @description  מוניטור חיים צף + יומן סבבים מפורט (זמן, זהב, ניסיון, ציוד מיוחד) + מסלול לחיצות אוטומטי + סינון דרגות + משתמשים + AFK
 // @match        https://www.playcotk.com/*
 // @match        https://playcotk.com/*
 // @run-at       document-idle
@@ -597,9 +597,9 @@ try {
   }
 
   // ════════════════════════════════════════════════════════════
-  //  v3.8: שמירת מצב מסלול הלחיצות בין טעינות קרב (המשך אוטומטי במסך 2) + סריקת כפתורים מלאה
+  //  v3.9: תיעוד מלא של כל הסבבים (זמן, זהב, ניסיון, שלל וציוד מיוחד) + לשונית יומן סבבים וסיכום
   // ════════════════════════════════════════════════════════════
-  var VERSION = '3.8';
+  var VERSION = '3.9';
   var LS = 'cotkhp_';
   function lsGet(k, d) {
     try { var v = localStorage.getItem(LS + k); return v === null ? d : JSON.parse(v); } catch (e) { return d; }
@@ -674,6 +674,20 @@ try {
     '#cotkhp-auto .cx-go{display:inline-block;padding:9px 16px;border-radius:16px;font-size:13px;font-weight:bold;cursor:pointer;border:1px solid #4ade80;background:rgba(34,197,94,.25);color:#fff;margin-left:8px}',
     '#cotkhp-auto .cx-stop{display:inline-block;padding:9px 16px;border-radius:16px;font-size:13px;font-weight:bold;cursor:pointer;border:1px solid #f87171;background:rgba(239,68,68,.28);color:#fff;margin-left:8px}',
     '#cotkhp-auto .cx-note{font-size:10px;color:#999;margin-top:8px;line-height:1.45}',
+    '#cotkhp-auto .cx-tabs{display:flex;gap:6px;margin-bottom:8px;border-bottom:1px solid rgba(212,175,55,.22);padding-bottom:6px}',
+    '#cotkhp-auto .cx-tab{flex:1;text-align:center;padding:6px 8px;border-radius:10px;font-size:12px;cursor:pointer;border:1px solid rgba(212,175,55,.25);background:rgba(255,255,255,.04);color:#ccc}',
+    '#cotkhp-auto .cx-tab.on{border-color:#facc15;background:rgba(250,204,21,.22);color:#fff;font-weight:bold}',
+    '#cotkhp-auto .cx-sum{padding:8px 9px;border-radius:8px;background:rgba(212,175,55,.09);border:1px solid rgba(212,175,55,.35);margin-bottom:8px;font-size:11px;line-height:1.55}',
+    '#cotkhp-auto .cx-sum b{color:#fde68a}',
+    '#cotkhp-auto .cx-loglist{max-height:36vh;overflow:auto;margin-top:6px;padding-left:2px}',
+    '#cotkhp-auto .cx-lrow{padding:7px 8px;margin-bottom:6px;border-radius:8px;background:rgba(255,255,255,.04);border:1px solid rgba(212,175,55,.18);font-size:11px;line-height:1.45}',
+    '#cotkhp-auto .cx-lrow.spec{border-color:rgba(192,132,252,.6);background:rgba(168,85,247,.09)}',
+    '#cotkhp-auto .cx-ltop{display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:3px}',
+    '#cotkhp-auto .cx-lloot{color:#e8dcc8;font-size:11px}',
+    '#cotkhp-auto .cx-lgear{margin-top:4px;display:flex;flex-wrap:wrap;gap:4px}',
+    '#cotkhp-auto .cx-gbadge{display:inline-block;padding:2px 7px;border-radius:10px;font-size:10px;background:rgba(192,132,252,.22);border:1px solid rgba(192,132,252,.55);color:#f3e8ff;font-weight:bold}',
+    '#cotkhp-auto .cx-ldel{cursor:pointer;padding:0 6px;opacity:.75}',
+    '#cotkhp-auto .cx-fbar{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}',
     '#cotkhp-autobadge{position:fixed;left:50%;top:8px;transform:translateX(-50%);z-index:100000;',
     'background:rgba(10,8,5,.92);border:1px solid #facc15;border-radius:14px;padding:4px 10px;',
     'font:11px system-ui,sans-serif;color:#fde68a;direction:rtl;display:none;align-items:center;gap:8px;box-shadow:0 2px 10px rgba(0,0,0,.6)}',
@@ -1529,7 +1543,7 @@ try {
     }
   });
 
-  // ── מסלול לחיצות קבוע: מסך ניצחון (המתנה להופעה מלאה) ← "אוטומט" ← "×1" ← קרב ← חזרה (שורד טעינת דף) ──
+  // ── מסלול לחיצות קבוע + יומן סבבים מפורט (זמן, זהב, ניסיון, שלל וציוד מיוחד) ──
   var autoEl = document.createElement('div');
   autoEl.id = 'cotkhp-auto';
   autoEl.setAttribute('data-cotkhp', '1');
@@ -1542,20 +1556,30 @@ try {
   document.body.appendChild(autoBadge);
   var autoBadgeTxt = autoBadge.querySelector('#cotkhp-ab-txt');
 
-  var AUTO_RESUME_TTL = 180000; // המשך אוטומטי אחרי טעינת קרב עד 3 דקות מהפעילות האחרונה
+  var AUTO_RESUME_TTL = 180000;
+  var MAX_ROUNDS_LOG = 200;
   var autoOpen = false;
   var autoRun = false;
   var autoTm = 0;
-  var autoCfg = lsGet('autocfg', { mult: 1, waitMs: 1500, limit: 0, keepAwake: true });
-  if (!autoCfg || typeof autoCfg !== 'object') autoCfg = { mult: 1, waitMs: 1500, limit: 0, keepAwake: true };
+  var autoTab = lsGet('autotab', 'ctrl'); // ctrl | log
+  var autoLogFilter = lsGet('autologf', 'all'); // all | session | gear
+  var autoCfg = lsGet('autocfg', { mult: 1, waitMs: 1500, limit: 0, keepAwake: true, logManual: false });
+  if (!autoCfg || typeof autoCfg !== 'object') autoCfg = { mult: 1, waitMs: 1500, limit: 0, keepAwake: true, logManual: false };
   if ([1, 5, 60].indexOf(autoCfg.mult) === -1) autoCfg.mult = 1;
   if (typeof autoCfg.waitMs !== 'number' || autoCfg.waitMs < 500) autoCfg.waitMs = 1500;
   if (typeof autoCfg.limit !== 'number' || autoCfg.limit < 0) autoCfg.limit = 0;
   if (typeof autoCfg.keepAwake !== 'boolean') autoCfg.keepAwake = true;
+  if (typeof autoCfg.logManual !== 'boolean') autoCfg.logManual = false;
 
-  var autoState = 'idle'; // idle | scan | wait_victory | after_auto | ready_count | after_count | in_battle | in_battle_last
+  var autoState = 'idle';
   var autoStatus = 'כבוי';
   var autoCycles = 0;
+  var autoSessionId = '';
+  var awaitingRoundResult = false;
+  var roundStartAt = 0;
+  var battleRareFinds = [];
+  var lastLoggedVicSig = '';
+  var clearRoundsArm = 0;
   var vicStableText = '';
   var vicStableSince = 0;
   var autoPhaseAt = 0;
@@ -1563,6 +1587,15 @@ try {
   var sawVictoryGone = true;
   var autoTapAttempts = 0;
   var lastAutoSaveAt = 0;
+
+  function fmtDurSec(s) {
+    s = Math.max(0, Math.round(s || 0));
+    var h = Math.floor(s / 3600);
+    var m = Math.floor((s % 3600) / 60);
+    var sec = s % 60;
+    if (h > 0) return h + ':' + pad(m) + ':' + pad(sec);
+    return pad(m) + ':' + pad(sec);
+  }
 
   function saveAutoPersist(force) {
     var now = Date.now();
@@ -1572,7 +1605,12 @@ try {
       run: !!autoRun,
       state: autoState,
       cycles: autoCycles,
+      sid: autoSessionId,
+      awaiting: !!awaitingRoundResult,
+      rStart: roundStartAt,
+      rares: battleRareFinds.slice(0, 12),
       lastVic: lastClickedVicSig,
+      lastLogSig: lastLoggedVicSig,
       sawGone: !!sawVictoryGone,
       phaseAt: autoPhaseAt,
       hb: now
@@ -1587,7 +1625,6 @@ try {
     } catch (e) {}
   }
 
-  // ניקוי טקסט כפתור: שומר עברית, אנגלית, ספרות וסימני כפל, ומסיר אמוג'י/תווי כיווניות
   function normBtnTxt(el) {
     if (!el) return '';
     return String(el.textContent || '')
@@ -1637,7 +1674,6 @@ try {
     return isVisibleClickable(el) ? el : null;
   }
 
-  // אוסף את כל הכפתורים בדף (ללא חיתוך של כפתורים בתחתית ה-DOM)
   function getCandidateButtons() {
     var seen = [];
     var out = [];
@@ -1651,7 +1687,6 @@ try {
     var primary = document.querySelectorAll('button, [role="button"], a');
     for (var i = 0; i < primary.length; i++) add(primary[i]);
 
-    // השלמה לאלמנטים מעוצבים (div/span) של React עם טקסט קצר של כפתור
     var extras = document.querySelectorAll('div, span');
     var maxScan = Math.min(extras.length, 2500);
     for (var j = 0; j < maxScan; j++) {
@@ -1686,7 +1721,6 @@ try {
     } catch (e) {}
   }
 
-  // לחיצה אמינה: DOM click + אירועי עכבר/מגע (מדויק ב-React), עם גיבוי מגע אנדרואיד בניסיון חוזר
   function performTap(el, useNativeFallback) {
     if (!el || !isVisibleClickable(el)) return false;
     var r = el.getBoundingClientRect();
@@ -1736,7 +1770,248 @@ try {
     return clicked;
   }
 
-  // איתור מסך ניצחון מלא (מסך 1 / מסך 3): כפתור "אוטומט" + "ניצחון" + זמן קרב + שלל + כפתורי פעולה
+  // ── קליטת הודעות "מציאה נדירה" בזמן קרב (לצירוף לסבב הנוכחי) ──
+  function scanRareDropBanner() {
+    try {
+      var appRoot = document.getElementById('root') || document.body;
+      if (!appRoot) return;
+      var full = appRoot.textContent || '';
+      if (full.indexOf('מציאה נדירה') === -1 && full.indexOf('ציוד מיוחד') === -1 && full.indexOf('חפץ נדיר') === -1) return;
+      var nodes = appRoot.querySelectorAll('div, span');
+      var maxN = Math.min(nodes.length, 600);
+      for (var i = 0; i < maxN; i++) {
+        var el = nodes[i];
+        if (!el || (el.closest && el.closest('[data-cotkhp]'))) continue;
+        var tc = (el.textContent || '').replace(/[\u200e\u200f\u00a0]/g, ' ').replace(/\s+/g, ' ').trim();
+        if (tc.length < 8 || tc.length > 120) continue;
+        if (tc.indexOf('מציאה נדירה') === -1 && tc.indexOf('חפץ נדיר') === -1) continue;
+        var cleaned = tc.replace(/^מציאה נדירה\s*[:\-–—]?\s*/, '').replace(/^מצאת\s+/, '').trim();
+        if (cleaned.length >= 2 && cleaned.length <= 80 && battleRareFinds.indexOf(cleaned) === -1) {
+          battleRareFinds.push(cleaned);
+          saveAutoPersist(true);
+        }
+        break;
+      }
+    } catch (e) {}
+  }
+
+  // ── ניתוח מלא של מסך הניצחון: זמן קרב, אויב, ניסיון, זהב, שלל נוסף וציוד מיוחד ──
+  var VIC_NOISE_RE = /^(?:ניצחון!?|victory!?|שלל\s+[\u0590-\u05FF\s]{1,24}|אסוף את השלל.*|הילחם שוב|אוטומט|auto|afk|ביטול|המשך|סגור|שופר.*|מתוכם.*|[✨✦✧◆♦★☆•·\-–—]+)$/i;
+  var VIC_PURE_NUM_RE = /^[+\-]?\s*\d[\d,]*(?:\.\d+)?\s*(?:[kKmMbB]|אלף|מיליון)?$/;
+  var VIC_PCT_RE = /^[\s()\[\]+\-]*\d+(?:[.,]\d+)?\s*%[\s()\[\]]*$/;
+  var VIC_XP_LBL_RE = /^(?:נקודות\s*)?(?:ניסיון|xp|exp|experience)$/i;
+  var VIC_GOLD_LBL_RE = /^(?:זהב|gold|מטבעות)$/i;
+  var VIC_GEAR_KW_RE = /ציוד|חפץ|נדיר|אפי|אגדי|מיתי|עתיק|ייחודי|סט|נשק|שריון|חרב|גרזן|קשת|מטה|מגן|קסדה|מגפיים|כפפות|טבעת|שרשרת|תליון|חגורה|גלימה|מגילה|מפתח|תיבת\s+אוצר|אבן|רליק|שריד|תכשיט|כובע|מכנס|rare|epic|legendary|mythic|unique|weapon|armor|ring|amulet|helm|shield|boots|gloves|scroll|relic|equipment|item/i;
+
+  function parseVictoryLoot(container) {
+    var raw = '';
+    try {
+      raw = (typeof container.innerText === 'string' && container.innerText) ? container.innerText : (container.textContent || '');
+    } catch (e) {
+      raw = (container && container.textContent) || '';
+    }
+    raw = raw.replace(/\u00a0/g, ' ').replace(/[\u200e\u200f]/g, '');
+    lsSet('autovicraw', { t: Date.now(), text: raw.slice(0, 1200) });
+
+    var out = {
+      enemyBase: '',
+      dur: 0,
+      xp: 0,
+      gold: 0,
+      other: {},
+      items: [],
+      raw: raw.slice(0, 900)
+    };
+
+    // חילוץ שם אויב מהשורה "<שם> הובסו / הובס"
+    var defM = raw.match(/([^\n\r]{2,40}?)\s+(?:הובסו|הובס|נוצחו|נוצח|defeated)\b/i);
+    if (defM) {
+      var candEnemy = cleanEncounterTitle(defM[1].replace(/[•·✨✦✧◆♦★☆]/g, ' ').trim());
+      if (candEnemy.length >= 2 && candEnemy.length <= 40 && !/ניצחון|שלל/.test(candEnemy)) {
+        out.enemyBase = candEnemy;
+      }
+    }
+
+    // חילוץ זמן הקרב (זמן הקרב: 00:41 או 01:02:15)
+    var tmM = raw.match(/(?:זמן הקרב|battle time)\s*:?\s*(?:(\d{1,2}):)?(\d{1,2}):(\d{2})/i) ||
+              raw.match(/\b(?:(\d{1,2}):)?(\d{2}):(\d{2})\b/);
+    if (tmM) {
+      var hh = tmM[1] ? parseInt(tmM[1], 10) : 0;
+      var mm = parseInt(tmM[2], 10) || 0;
+      var ss = parseInt(tmM[3], 10) || 0;
+      out.dur = hh * 3600 + mm * 60 + ss;
+    }
+
+    // פירוק שורות וניקוי שורות בונוס ("מתוכם ..."), אחוזים וכפתורים
+    var rawLines = raw.split(/[\n\r]+/);
+    var lines = [];
+    for (var i = 0; i < rawLines.length; i++) {
+      var ln = rawLines[i].replace(/[•·✨✦✧◆♦★☆]/g, ' ').replace(/\s+/g, ' ').trim();
+      if (!ln) continue;
+      if (/^מתוכם\b/i.test(ln)) continue;
+      if (/^(?:זמן הקרב|battle time)\b/i.test(ln)) continue;
+      if (/(?:הובסו|הובס|נוצחו|נוצח|defeated)\b/i.test(ln) && ln.length < 48) continue;
+      if (VIC_PCT_RE.test(ln)) continue;
+      if (VIC_NOISE_RE.test(ln)) continue;
+      lines.push(ln);
+    }
+
+    var pendNum = null;
+    var pendLbl = '';
+
+    function assignLoot(lbl, val) {
+      var cl = cleanLabel(lbl);
+      val = Math.round(Math.abs(val || 0));
+      if (!cl || val <= 0) return false;
+      if (VIC_XP_LBL_RE.test(cl) || XP_RE.test(cl)) {
+        if (!out.xp) out.xp = val;
+        return true;
+      }
+      if (VIC_GOLD_LBL_RE.test(cl) || GOLD_RE.test(cl)) {
+        if (!out.gold) out.gold = val;
+        return true;
+      }
+      out.other[cl] = (out.other[cl] || 0) + val;
+      return true;
+    }
+
+    function addSpecialItem(txt) {
+      var c = String(txt || '').replace(/[•·✨✦✧◆♦★☆]/g, ' ').replace(/\s+/g, ' ').trim();
+      if (c.length < 2 || c.length > 85) return;
+      if (VIC_NOISE_RE.test(c) || VIC_PCT_RE.test(c) || VIC_PURE_NUM_RE.test(c)) return;
+      if (VIC_XP_LBL_RE.test(c) || VIC_GOLD_LBL_RE.test(c)) return;
+      if (/^(?:קופסאות מתנה|יהלומי יצירה|יהלומים ירוקים|יהלומים|שיקויים|שיקויים שהוצאו|קרבות)$/i.test(c)) return;
+      if (!/[A-Za-z\u0590-\u05FF]/.test(c)) return;
+      if (out.items.indexOf(c) === -1) out.items.push(c);
+    }
+
+    for (var li = 0; li < lines.length; li++) {
+      var line = lines[li];
+      var isNum = VIC_PURE_NUM_RE.test(line);
+      if (isNum) {
+        var nv = toNum(line);
+        if (pendLbl) {
+          assignLoot(pendLbl, nv);
+          pendLbl = '';
+        } else {
+          pendNum = nv;
+        }
+        continue;
+      }
+
+      var numStartM = line.match(/^[+\-]?\s*(\d[\d,]*(?:\.\d+)?\s*(?:[kKmM]\b|אלף|מיליון)?)\s+([^\d%].+)$/);
+      var numEndM = !numStartM && line.match(/^([^\d%]+?)\s*[:：]?\s*[+\-]?\s*(\d[\d,]*(?:\.\d+)?\s*(?:[kKmM]\b|אלף|מיליון)?)$/);
+      if (numStartM && !VIC_GEAR_KW_RE.test(line)) {
+        if (pendLbl) { addSpecialItem(pendLbl); pendLbl = ''; }
+        pendNum = null;
+        assignLoot(numStartM[2], toNum(numStartM[1]));
+        continue;
+      }
+      if (numEndM && !VIC_GEAR_KW_RE.test(line)) {
+        if (pendLbl) { addSpecialItem(pendLbl); pendLbl = ''; }
+        pendNum = null;
+        assignLoot(numEndM[1], toNum(numEndM[2]));
+        continue;
+      }
+
+      if (pendNum !== null) {
+        if (VIC_GEAR_KW_RE.test(line)) {
+          addSpecialItem(line + (pendNum > 1 ? ' ×' + pendNum : ''));
+        } else {
+          assignLoot(line, pendNum);
+        }
+        pendNum = null;
+        continue;
+      }
+
+      if (pendLbl) {
+        addSpecialItem(pendLbl);
+        pendLbl = '';
+      }
+
+      if (VIC_GEAR_KW_RE.test(line)) {
+        addSpecialItem(line);
+      } else {
+        pendLbl = line;
+      }
+    }
+    if (pendLbl) addSpecialItem(pendLbl);
+
+    // סריקה משלימה של תגיות title / alt של חפצי ציוד בתוך חלון הניצחון
+    try {
+      if (container && container.querySelectorAll) {
+        var titled = container.querySelectorAll('[title], img[alt]');
+        for (var ti = 0; ti < Math.min(titled.length, 40); ti++) {
+          var attr = (titled[ti].getAttribute('title') || titled[ti].getAttribute('alt') || '').trim();
+          if (attr && VIC_GEAR_KW_RE.test(attr)) addSpecialItem(attr);
+        }
+      }
+    } catch (e2) {}
+
+    // צירוף מציאות נדירות שנקלטו במהלך הקרב
+    for (var ri = 0; ri < battleRareFinds.length; ri++) {
+      addSpecialItem(battleRareFinds[ri]);
+    }
+
+    return out;
+  }
+
+  function resolveRoundSource(parsed) {
+    var diff = (battle && battle.diff) || diffCacheVal || DIFF_NORM;
+    if (parsed.enemyBase && goodName(parsed.enemyBase)) {
+      return aliasOf(parsed.enemyBase + ' (' + diff + ')');
+    }
+    if (battle && battle.sig && (Date.now() - battle.last) < 600000) {
+      return aliasOf(battle.sig);
+    }
+    var topT = readTopEncounterTitle(false);
+    if (topT && goodName(topT)) return aliasOf(topT + ' (' + diff + ')');
+    return 'לא ידוע';
+  }
+
+  function recordVictoryRound(vic, isManual) {
+    if (!vic || !vic.container) return null;
+    if (vic.sig && vic.sig === lastLoggedVicSig) return null;
+    var parsed = parseVictoryLoot(vic.container);
+    var now = Date.now();
+    var wallDur = roundStartAt > 0 ? Math.max(1, Math.round((now - roundStartAt) / 1000)) : 0;
+    var dur = parsed.dur > 0 ? parsed.dur : wallDur;
+
+    var rounds = lsGet('autorounds', []);
+    if (rounds.length) {
+      var prev = rounds[rounds.length - 1];
+      if (now - prev.t < 20000 && prev.xp === parsed.xp && prev.gold === parsed.gold && prev.dur === dur) {
+        lastLoggedVicSig = vic.sig;
+        return null;
+      }
+    }
+
+    var rec = {
+      id: now.toString(36) + Math.random().toString(36).slice(2, 6),
+      sid: autoSessionId || (isManual ? 'manual' : 'auto'),
+      num: isManual ? 0 : Math.max(1, autoCycles),
+      t: now,
+      src: resolveRoundSource(parsed),
+      dur: dur,
+      wall: wallDur,
+      xp: parsed.xp || 0,
+      gold: parsed.gold || 0,
+      other: parsed.other || {},
+      items: parsed.items || [],
+      man: !!isManual
+    };
+    rounds.push(rec);
+    lsSet('autorounds', rounds.slice(-MAX_ROUNDS_LOG));
+    lastLoggedVicSig = vic.sig;
+    battleRareFinds = [];
+    roundStartAt = 0;
+
+    if (rec.items.length > 0) {
+      toast('\u2728 נפל ציוד/מציאה מיוחדת: ' + rec.items.join(' · '), 5000);
+    }
+    return rec;
+  }
+
   function findVictoryScreen() {
     var btns = getCandidateButtons();
     var autoBtn = null;
@@ -1775,7 +2050,6 @@ try {
     };
   }
 
-  // איתור מסך בחירת מספר קרבות אוטומטיים (מסך 2): "ביטול" + "×1" / "×5" / "×60"
   function findCountPickerBtn(mult) {
     var btns = getCandidateButtons();
     var hasCancel = false;
@@ -1837,13 +2111,72 @@ try {
       autoState: autoState,
       autoStatus: autoStatus,
       savedState: lsGet('autostate', null),
+      roundsCount: lsGet('autorounds', []).length,
       mult: autoCfg.mult,
       victoryFound: !!vic,
       victoryReady: !!(vic && vic.ready),
+      victoryParsed: vic ? parseVictoryLoot(vic.container) : null,
       countBtnFound: !!cnt,
       defeatFound: hasDefeatScreen(),
       buttons: list
     }, null, 1);
+  }
+
+  function filterAutoRounds(all) {
+    if (autoLogFilter === 'session') {
+      var sid = autoSessionId || (all.length ? all[all.length - 1].sid : '');
+      return sid ? all.filter(function (r) { return r.sid === sid; }) : [];
+    }
+    if (autoLogFilter === 'gear') {
+      return all.filter(function (r) { return r.items && r.items.length > 0; });
+    }
+    return all;
+  }
+
+  function summarizeRounds(list) {
+    var s = { n: list.length, dur: 0, xp: 0, gold: 0, other: {}, items: [] };
+    for (var i = 0; i < list.length; i++) {
+      var r = list[i];
+      s.dur += r.dur || 0;
+      s.xp += r.xp || 0;
+      s.gold += r.gold || 0;
+      var oks = Object.keys(r.other || {});
+      for (var j = 0; j < oks.length; j++) {
+        s.other[oks[j]] = (s.other[oks[j]] || 0) + (r.other[oks[j]] || 0);
+      }
+      var its = r.items || [];
+      for (var k = 0; k < its.length; k++) {
+        s.items.push({ t: r.t, src: r.src, name: its[k] });
+      }
+    }
+    return s;
+  }
+
+  function formatRoundsTextExport(list) {
+    var sum = summarizeRounds(list);
+    var out = [];
+    out.push('=== יומן סבבים COTK (v' + VERSION + ') ===');
+    out.push('סבבים: ' + sum.n + ' | זמן קרבות: ' + fmtDurSec(sum.dur) + (sum.n ? (' (ממוצע ' + fmtDurSec(sum.dur / sum.n) + ')') : ''));
+    out.push('ניסיון: ' + fmtN(sum.xp) + (sum.dur > 0 ? (' (' + fmtN(sum.xp / sum.dur * 3600) + '/ש׳)') : ''));
+    out.push('זהב: ' + fmtN(sum.gold) + (sum.dur > 0 ? (' (' + fmtN(sum.gold / sum.dur * 3600) + '/ש׳)') : ''));
+    var oks = Object.keys(sum.other);
+    if (oks.length) {
+      out.push('שלל נוסף: ' + oks.map(function (k) { return k + ': ' + fmtN(sum.other[k]); }).join(' · '));
+    }
+    if (sum.items.length) {
+      out.push('ציוד מיוחד/מציאות (' + sum.items.length + '): ' + sum.items.map(function (x) { return x.name; }).join(', '));
+    }
+    out.push('');
+    list.slice().reverse().forEach(function (r, idx) {
+      var numLbl = r.num > 0 ? ('#' + r.num) : ('ידני ' + (list.length - idx));
+      var line = numLbl + ' | ' + fmtDate(r.t) + ' | ' + (r.src || 'לא ידוע') + ' | זמן ' + fmtDurSec(r.dur) +
+        ' | +' + fmtN(r.xp) + ' ניסיון | +' + fmtN(r.gold) + ' זהב';
+      var rOks = Object.keys(r.other || {});
+      if (rOks.length) line += ' | ' + rOks.map(function (k) { return fmtN(r.other[k]) + ' ' + k; }).join(', ');
+      if (r.items && r.items.length) line += ' | ציוד מיוחד: ' + r.items.join(', ');
+      out.push(line);
+    });
+    return out.join('\n');
   }
 
   function updateAutoUi() {
@@ -1855,12 +2188,12 @@ try {
       } else {
         dockAuto.classList.remove('run');
         dockAuto.textContent = '\u25B6\uFE0F';
-        dockAuto.title = 'מסלול לחיצות אוטומטי';
+        dockAuto.title = 'מסלול לחיצות ויומן סבבים';
       }
     }
     if (autoRun) {
       var limStr = autoCfg.limit > 0 ? '/' + autoCfg.limit : '';
-      autoBadgeTxt.textContent = '\u25B6\uFE0F ' + autoStatus + ' · סיבובים: ' + autoCycles + limStr;
+      autoBadgeTxt.textContent = '\u25B6\uFE0F ' + autoStatus + ' · סבבים: ' + autoCycles + limStr;
       autoBadge.style.display = 'flex';
     } else {
       autoBadge.style.display = 'none';
@@ -1869,6 +2202,89 @@ try {
   }
 
   function renderAuto() {
+    var allRounds = lsGet('autorounds', []);
+    var gearTotal = 0;
+    for (var gi = 0; gi < allRounds.length; gi++) {
+      if (allRounds[gi].items && allRounds[gi].items.length) gearTotal++;
+    }
+
+    var h = '<div class="cx-h"><b>\u25B6\uFE0F מסלול לחיצות ויומן סבבים (v' + VERSION + ')</b><span class="cx-x" data-a="autoclose">\u2715</span></div>';
+    h += '<div class="cx-tabs">' +
+      '<span class="cx-tab' + (autoTab === 'ctrl' ? ' on' : '') + '" data-a="atab" data-v="ctrl">\u2699\uFE0F הפעלה והגדרות</span>' +
+      '<span class="cx-tab' + (autoTab === 'log' ? ' on' : '') + '" data-a="atab" data-v="log">\uD83D\uDCCB יומן סבבים (' + allRounds.length + ')</span>' +
+      '</div>';
+
+    if (autoTab === 'log') {
+      var filtered = filterAutoRounds(allRounds);
+      var sum = summarizeRounds(filtered);
+      var sesCount = allRounds.filter(function (r) {
+        var sid = autoSessionId || (allRounds.length ? allRounds[allRounds.length - 1].sid : '');
+        return sid && r.sid === sid;
+      }).length;
+
+      h += '<div class="cx-row" style="margin-top:0">' +
+        '<span class="cx-opt' + (autoLogFilter === 'all' ? ' on' : '') + '" data-a="alf" data-v="all">הכל (' + allRounds.length + ')</span>' +
+        '<span class="cx-opt' + (autoLogFilter === 'session' ? ' on' : '') + '" data-a="alf" data-v="session">סשן אחרון (' + sesCount + ')</span>' +
+        '<span class="cx-opt' + (autoLogFilter === 'gear' ? ' on' : '') + '" data-a="alf" data-v="gear">\u2728 ציוד מיוחד (' + gearTotal + ')</span>' +
+        '</div>';
+
+      if (!filtered.length) {
+        h += '<div class="cx-note" style="font-size:12px;padding:12px 2px;color:#bbb">' +
+          (allRounds.length
+            ? 'אין סבבים התואמים לסינון הזה. לחץ על "הכל" לצפייה בכל הסבבים.'
+            : 'עדיין לא תועדו סבבים. הפעל את המסלול האוטומטי ובכל סיום קרב יירשמו כאן הזמן, הזהב, הניסיון, השלל וכל ציוד מיוחד שייפול.') +
+          '</div>';
+      } else {
+        var avgSec = sum.n > 0 ? Math.round(sum.dur / sum.n) : 0;
+        var xpHr = sum.dur > 0 ? fmtN(sum.xp / sum.dur * 3600) : '0';
+        var goldHr = sum.dur > 0 ? fmtN(sum.gold / sum.dur * 3600) : '0';
+        var oks = Object.keys(sum.other);
+        h += '<div class="cx-sum">' +
+          '<b>סיכום (' + sum.n + ' סבבים):</b> זמן קרבות <b>' + fmtDurSec(sum.dur) + '</b> (ממוצע ' + fmtDurSec(avgSec) + '/סבב)<br>' +
+          '\u2B50 ניסיון: <b>' + fmtN(sum.xp) + '</b> (' + xpHr + "/ש׳) · \uD83E\uDE99 זהב: <b>" + fmtN(sum.gold) + '</b> (' + goldHr + "/ש׳)";
+        if (oks.length) {
+          h += '<br>\uD83C\uDF81 שלל: ' + oks.slice(0, 6).map(function (k) { return esc(k) + ': <b>' + fmtN(sum.other[k]) + '</b>'; }).join(' · ');
+        }
+        if (sum.items.length) {
+          h += '<br>\u2728 ציוד מיוחד/מציאות (' + sum.items.length + '): <b>' + esc(sum.items.slice(-8).map(function (x) { return x.name; }).join(', ')) + '</b>';
+        }
+        h += '</div>';
+
+        h += '<div class="cx-loglist">';
+        var rev = filtered.slice().reverse().slice(0, 100);
+        for (var i = 0; i < rev.length; i++) {
+          var r = rev[i];
+          var hasGear = r.items && r.items.length > 0;
+          var rNum = r.num > 0 ? ('#' + r.num) : 'ידני';
+          var rOks = Object.keys(r.other || {});
+          h += '<div class="cx-lrow' + (hasGear ? ' spec' : '') + '">' +
+            '<div class="cx-ltop"><span><b>' + esc(rNum) + '</b> · ' + fmtDate(r.t) + ' · ' + formatSrcHtml(r.src) + '</span>' +
+            '<span>\u23F1 ' + fmtDurSec(r.dur) + '<span class="cx-ldel" data-a="aldel" data-v="' + esc(r.id) + '">\uD83D\uDDD1</span></span></div>' +
+            '<div class="cx-lloot">\u2B50 +' + fmtN(r.xp) + ' ניסיון · \uD83E\uDE99 +' + fmtN(r.gold) + ' זהב' +
+            (rOks.length ? (' · ' + rOks.slice(0, 5).map(function (k) { return '+' + fmtN(r.other[k]) + ' ' + esc(k); }).join(' · ')) : '') +
+            '</div>';
+          if (hasGear) {
+            h += '<div class="cx-lgear">';
+            for (var k = 0; k < r.items.length; k++) {
+              h += '<span class="cx-gbadge">\u2728 ' + esc(r.items[k]) + '</span>';
+            }
+            h += '</div>';
+          }
+          h += '</div>';
+        }
+        h += '</div>';
+      }
+
+      h += '<div class="cx-fbar">' +
+        '<span class="cx-opt" data-a="alcopy">העתק סיכום</span>' +
+        '<span class="cx-opt" data-a="aljson">העתק JSON</span>' +
+        '<span class="cx-opt" data-a="alraw">טקסט ניצחון אחרון</span>' +
+        '<span class="cx-opt" data-a="alclr">נקה יומן</span></div>';
+      autoEl.innerHTML = h;
+      return;
+    }
+
+    // ── לשונית הפעלה והגדרות ──
     var limStr = autoCfg.limit > 0 ? ' מתוך ' + autoCfg.limit : '';
     var liveVic = findVictoryScreen();
     var liveCnt = findCountPickerBtn(autoCfg.mult);
@@ -1878,9 +2294,8 @@ try {
         ? (liveVic.ready ? 'מסך ניצחון מלא + אוטומט זוהו \u2705' : 'מסך ניצחון נטען...')
         : 'לא זוהה כרגע מסך ניצחון או \u00D7' + autoCfg.mult);
 
-    var h = '<div class="cx-h"><b>\u25B6\uFE0F מסלול לחיצות קבוע (v' + VERSION + ')</b><span class="cx-x" data-a="autoclose">\u2715</span></div>';
-    h += '<div class="cx-st"><b>מסלול:</b> מסך ניצחון (המתנה להופעה מלאה) \u2190 <b>אוטומט</b> \u2190 <b>\u00D7' + autoCfg.mult + '</b> \u2190 המתנה לקרב הבא<br>' +
-      '<b>מצב:</b> ' + esc(autoStatus) + ' · <b>סיבובים:</b> ' + autoCycles + limStr + '<br>' +
+    h += '<div class="cx-st"><b>מסלול:</b> מסך ניצחון (תיעוד שלל + המתנה) \u2190 <b>אוטומט</b> \u2190 <b>\u00D7' + autoCfg.mult + '</b> \u2190 קרב הבא<br>' +
+      '<b>מצב:</b> ' + esc(autoStatus) + ' · <b>סבבים בסשן:</b> ' + autoCycles + limStr + '<br>' +
       '<b>מזהה כרגע על המסך:</b> ' + esc(liveSee) + '</div>';
 
     h += '<div class="cx-row"><span class="cx-lbl">כפתור במסך 2:</span>';
@@ -1895,11 +2310,14 @@ try {
     });
     h += '</div>';
 
-    h += '<div class="cx-row"><span class="cx-lbl">מגבלת סיבובים:</span>';
+    h += '<div class="cx-row"><span class="cx-lbl">מגבלת סבבים:</span>';
     [[0, 'ללא הגבלה'], [10, '10'], [25, '25'], [50, '50'], [100, '100']].forEach(function (l) {
       h += '<span class="cx-opt' + (autoCfg.limit === l[0] ? ' on' : '') + '" data-a="alim" data-v="' + l[0] + '">' + l[1] + '</span>';
     });
     h += '</div>';
+
+    h += '<div class="cx-row"><span class="cx-lbl">תיעוד ידני:</span>' +
+      '<span class="cx-opt' + (autoCfg.logManual ? ' on' : '') + '" data-a="aman">תעד גם ניצחונות ידניים: ' + (autoCfg.logManual ? 'פעיל' : 'כבוי') + '</span></div>';
 
     if (hasAccBridge) {
       h += '<div class="cx-row"><span class="cx-lbl">מסך בזמן ריצה:</span>' +
@@ -1913,7 +2331,7 @@ try {
       h += '<span class="cx-go" data-a="astart">\u25B6 הפעל מסלול עכשיו</span>';
     }
     h += '<span class="cx-opt" data-a="adbg">העתק אבחון</span></div>';
-    h += '<div class="cx-note">המסלול ממשיך אוטומטית גם כשהמשחק טוען קרב חדש. במסך הניצחון הוא מוודא שהכל הופיע והתייצב ורק אז לוחץ. עצירה מהירה בכל רגע בלחיצה על \u23F9 או על "עצור".</div>';
+    h += '<div class="cx-note">כל סבב שמסתיים נרשם אוטומטית בלשונית "יומן סבבים" עם זמן הקרב, זהב, ניסיון, יהלומים, קופסאות וציוד מיוחד.</div>';
     autoEl.innerHTML = h;
   }
 
@@ -1933,10 +2351,15 @@ try {
 
   function startAuto() {
     if (autoRun) return;
+    var startedOnVic = !!findVictoryScreen();
     autoRun = true;
     autoOpen = false;
     autoEl.style.display = 'none';
     autoCycles = 0;
+    autoSessionId = Date.now().toString(36);
+    awaitingRoundResult = !startedOnVic;
+    roundStartAt = startedOnVic ? 0 : Date.now();
+    battleRareFinds = [];
     autoState = 'scan';
     autoStatus = 'מחפש מסך ניצחון או ×' + autoCfg.mult + '...';
     vicStableText = '';
@@ -1959,13 +2382,13 @@ try {
     autoTm = 0;
     autoState = 'idle';
     autoStatus = reason ? ('נעצר (' + reason + ')') : 'כבוי';
+    awaitingRoundResult = false;
     saveAutoPersist(true);
     setScreenAwake(false);
     updateAutoUi();
     if (wasRunning && reason) toast('מסלול הלחיצות נעצר: ' + reason, 3200);
   }
 
-  // המשך אוטומטי אם הדף נטען מחדש / הוזרק מחדש באמצע מסלול פעיל (למשל במעבר ממסך 1 למסך 2)
   function resumeAutoIfNeeded() {
     var saved = lsGet('autostate', null);
     if (!saved || !saved.run) return;
@@ -1976,8 +2399,13 @@ try {
     }
     autoRun = true;
     autoCycles = saved.cycles || 0;
+    autoSessionId = saved.sid || Date.now().toString(36);
+    awaitingRoundResult = !!saved.awaiting;
+    roundStartAt = saved.rStart || 0;
+    battleRareFinds = Array.isArray(saved.rares) ? saved.rares.slice(0, 12) : [];
     autoState = saved.state || 'scan';
     lastClickedVicSig = saved.lastVic || '';
+    lastLoggedVicSig = saved.lastLogSig || '';
     sawVictoryGone = saved.sawGone !== false;
     autoPhaseAt = saved.phaseAt || Date.now();
     autoStatus = 'ממשיך אחרי טעינת קרב...';
@@ -2026,14 +2454,16 @@ try {
         }
         if (now - autoPhaseAt >= 360) {
           var useNative2 = autoTapAttempts > 0;
-          // שומרים מצב לפני הלחיצה למקרה שהלחיצה טוענת דף חדש מיד
           autoCycles++;
           autoState = 'after_count';
           autoPhaseAt = now;
           autoTapAttempts++;
+          awaitingRoundResult = true;
+          roundStartAt = now;
+          battleRareFinds = [];
           saveAutoPersist(true);
           if (performTap(countBtn, useNative2)) {
-            autoStatus = 'נלחץ ×' + autoCfg.mult + ' – מתחיל קרב #' + autoCycles;
+            autoStatus = 'נלחץ ×' + autoCfg.mult + ' – מתחיל סבב #' + autoCycles;
             updateAutoUi();
             scheduleAuto(850);
             return;
@@ -2062,7 +2492,7 @@ try {
       autoTapAttempts = 0;
       if (autoCfg.limit > 0 && autoCycles >= autoCfg.limit) {
         autoState = 'in_battle_last';
-        autoStatus = 'קרב אחרון (' + autoCycles + '/' + autoCfg.limit + ')...';
+        autoStatus = 'סבב אחרון (' + autoCycles + '/' + autoCfg.limit + ')...';
       } else {
         autoState = 'in_battle';
         autoStatus = 'בקרב – ממתין למסך ניצחון...';
@@ -2075,16 +2505,17 @@ try {
       return;
     }
 
-    // אין מסך ניצחון על המסך
+    // אין מסך ניצחון על המסך (אנחנו בקרב או במעבר)
     if (!vic) {
       sawVictoryGone = true;
       vicStableText = '';
       vicStableSince = 0;
       autoTapAttempts = 0;
+      scanRareDropBanner();
       if (autoState === 'after_auto' && now - autoPhaseAt < 5000) {
         autoStatus = 'ממתין לכפתור ×' + autoCfg.mult + '...';
       } else if (autoState === 'in_battle_last') {
-        autoStatus = 'קרב אחרון (' + autoCycles + '/' + autoCfg.limit + ')...';
+        autoStatus = 'סבב אחרון (' + autoCycles + '/' + autoCfg.limit + ')...';
       } else {
         if (autoState !== 'in_battle') {
           autoState = 'in_battle';
@@ -2100,7 +2531,21 @@ try {
     // ── שלב 1 / 3: מסך ניצחון נמצא על המסך ──
     if (autoState === 'in_battle_last') {
       if (vic.ready) {
-        stopAuto('הושלמו ' + autoCycles + ' סיבובים');
+        if (vic.sig !== vicStableText) {
+          vicStableText = vic.sig;
+          vicStableSince = now;
+          scheduleAuto(450);
+          return;
+        }
+        if (now - vicStableSince < 700) {
+          scheduleAuto(350);
+          return;
+        }
+        if (awaitingRoundResult) {
+          recordVictoryRound(vic, false);
+          awaitingRoundResult = false;
+        }
+        stopAuto('הושלמו ' + autoCycles + ' סבבים (תועדו ביומן)');
         return;
       }
       scheduleAuto(500);
@@ -2154,8 +2599,13 @@ try {
       return;
     }
 
+    // מתעד את הסבב שהסתיים (לאחר שהמסך התייצב במלואו) לפני הלחיצה על "אוטומט"
+    if (awaitingRoundResult) {
+      recordVictoryRound(vic, false);
+      awaitingRoundResult = false;
+    }
+
     var useNative1 = autoTapAttempts > 0;
-    // שומרים מצב לפני הלחיצה על "אוטומט" כי מיד אחריה המשחק טוען את הקרב החדש
     lastClickedVicSig = vic.sig;
     sawVictoryGone = false;
     autoState = 'after_auto';
@@ -2176,6 +2626,29 @@ try {
     }
   }
 
+  // תיעוד ניצחונות ידניים (רק אם המשתמש הפעיל את האפשרות בהגדרות)
+  var manVicSig = '', manVicSince = 0;
+  function checkManualVictoryLog() {
+    if (autoRun || !autoCfg.logManual) return;
+    var vic = findVictoryScreen();
+    if (!vic || !vic.ready) {
+      manVicSig = '';
+      manVicSince = 0;
+      return;
+    }
+    if (vic.sig === lastLoggedVicSig) return;
+    var now = Date.now();
+    if (vic.sig !== manVicSig) {
+      manVicSig = vic.sig;
+      manVicSince = now;
+      return;
+    }
+    if (now - manVicSince >= 800) {
+      var rec = recordVictoryRound(vic, true);
+      if (rec && autoOpen && autoTab === 'log') renderAuto();
+    }
+  }
+
   autoBadge.addEventListener('click', function (e) {
     var el = e.target && e.target.closest ? e.target.closest('[data-a=abstop]') : null;
     if (el) stopAuto('נעצר על ידך');
@@ -2187,14 +2660,45 @@ try {
     if (!el) return;
     var a = el.getAttribute('data-a'), v = el.getAttribute('data-v');
     if (a === 'autoclose') toggleAuto();
+    else if (a === 'atab') { autoTab = v; lsSet('autotab', v); renderAuto(); }
+    else if (a === 'alf') { autoLogFilter = v; lsSet('autologf', v); renderAuto(); }
     else if (a === 'amult') { autoCfg.mult = +v || 1; lsSet('autocfg', autoCfg); renderAuto(); }
     else if (a === 'await') { autoCfg.waitMs = +v || 1500; lsSet('autocfg', autoCfg); renderAuto(); }
     else if (a === 'alim') { autoCfg.limit = +v || 0; lsSet('autocfg', autoCfg); renderAuto(); }
+    else if (a === 'aman') { autoCfg.logManual = !autoCfg.logManual; lsSet('autocfg', autoCfg); renderAuto(); }
     else if (a === 'aawake') {
       autoCfg.keepAwake = !autoCfg.keepAwake;
       lsSet('autocfg', autoCfg);
       if (autoRun) setScreenAwake(autoCfg.keepAwake);
       renderAuto();
+    }
+    else if (a === 'aldel') {
+      lsSet('autorounds', lsGet('autorounds', []).filter(function (r) { return r.id !== v; }));
+      renderAuto();
+    }
+    else if (a === 'alcopy') {
+      var list = filterAutoRounds(lsGet('autorounds', []));
+      if (!list.length) toast('אין סבבים להעתקה', 2000);
+      else copyText(formatRoundsTextExport(list));
+    }
+    else if (a === 'aljson') {
+      copyText(JSON.stringify(filterAutoRounds(lsGet('autorounds', [])), null, 1));
+    }
+    else if (a === 'alraw') {
+      var rv = lsGet('autovicraw', null);
+      if (rv && rv.text) copyText(rv.text);
+      else toast('עדיין לא נקלט מסך ניצחון', 2200);
+    }
+    else if (a === 'alclr') {
+      if (Date.now() - clearRoundsArm < 3000) {
+        lsSet('autorounds', []);
+        clearRoundsArm = 0;
+        renderAuto();
+        toast('יומן הסבבים נוקה', 1800);
+      } else {
+        clearRoundsArm = Date.now();
+        toast('לחץ שוב תוך 3 שניות כדי למחוק את כל יומן הסבבים', 3000);
+      }
     }
     else if (a === 'adbg') copyText(dumpAutoDebug());
     else if (a === 'astart') startAuto();
@@ -2629,7 +3133,7 @@ try {
     if (Date.now() - lastTouch < 400) { scheduleUpd(400); return; }
     var t0 = Date.now();
     var inBattle = false;
-    try { inBattle = upd(); } catch (e) { reportErr(e); }
+    try { inBattle = upd(); if (!inBattle && autoCfg.logManual && !autoRun) checkManualVictoryLog(); } catch (e) { reportErr(e); }
     var elapsed = Date.now() - t0;
     var nextMs = (inBattle && enabled && !collapsed) ? 750 : 1500;
     // הגנה אוטומטית: אם ריצה אחת לקחה מעל 25ms, מרחיבים את המרווח כדי שהמשחק יישאר חלק
@@ -2659,6 +3163,7 @@ try {
     pending: function () { return lsGet('pending', []); },
     nameq: function () { return lsGet('nameq', []); },
     groups: groups,
+    rounds: function () { return lsGet('autorounds', []); },
     startAuto: startAuto,
     stopAuto: stopAuto,
     destroy: function () {
@@ -2682,7 +3187,7 @@ try {
     var b = document.createElement('div');
     b.setAttribute('data-cotkhp', '1');
     b.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:2147483647;background:#7f1d1d;color:#fff;font:12px/1.4 sans-serif;padding:6px 10px;direction:ltr;word-break:break-all';
-    b.textContent = 'COTK HP v3.8 load error: ' + (err && err.message ? err.message : err);
+    b.textContent = 'COTK HP v3.9 load error: ' + (err && err.message ? err.message : err);
     (document.body || document.documentElement).appendChild(b);
   } catch (e2) {}
 }
