@@ -30,7 +30,7 @@ jobs:
             exit 1
           fi
           SCRIPT_VER=$( (grep -m1 -oE '@version[[:space:]]+[0-9]+(\.[0-9]+)*' _build/app/src/main/assets/hp-monitor.js || true) | awk '{print $2}' )
-          SCRIPT_VER="${SCRIPT_VER:-3.6}"
+          SCRIPT_VER="${SCRIPT_VER:-4.0}"
           VER_CODE=$(( $(date +%s) / 10 ))
           echo "SCRIPT_VER=$SCRIPT_VER" >> "$GITHUB_ENV"
           echo "VER_CODE=$VER_CODE" >> "$GITHUB_ENV"
@@ -132,6 +132,8 @@ jobs:
               private CookieManager activeCookies;
               private String hpScript = "";
               private boolean multiProfileSupported = false;
+              private boolean keepScreenOnFlag = false;
+              private boolean screenDimmed = false;
 
               private final Handler mainHandler = new Handler(Looper.getMainLooper());
               private final Object accountsLock = new Object();
@@ -220,11 +222,24 @@ jobs:
                   wv.loadUrl(START_URL);
               }
 
-              private void switchProfileOnUi(String profileId) {
+              private void applyWindowScreenState() {
                   try {
-                      getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                      if (keepScreenOnFlag || screenDimmed) {
+                          getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                      } else {
+                          getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                      }
+                      WindowManager.LayoutParams lp = getWindow().getAttributes();
+                      lp.screenBrightness = screenDimmed ? 0.01f : WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE;
+                      getWindow().setAttributes(lp);
                   } catch (Exception ignored) {
                   }
+              }
+
+              private void switchProfileOnUi(String profileId) {
+                  keepScreenOnFlag = false;
+                  screenDimmed = false;
+                  applyWindowScreenState();
                   if (activeCookies != null) {
                       try {
                           activeCookies.flush();
@@ -481,14 +496,19 @@ jobs:
                       mainHandler.post(new Runnable() {
                           @Override
                           public void run() {
-                              try {
-                                  if (keep) {
-                                      getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-                                  } else {
-                                      getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-                                  }
-                              } catch (Exception ignored) {
-                              }
+                              keepScreenOnFlag = keep;
+                              applyWindowScreenState();
+                          }
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public void setScreenDim(final boolean dim) {
+                      mainHandler.post(new Runnable() {
+                          @Override
+                          public void run() {
+                              screenDimmed = dim;
+                              applyWindowScreenState();
                           }
                       });
                   }
@@ -528,11 +548,20 @@ jobs:
               @Override
               protected void onResume() {
                   super.onResume();
+                  applyWindowScreenState();
                   if (webView != null) webView.onResume();
               }
 
               @Override
               protected void onPause() {
+                  if (screenDimmed) {
+                      try {
+                          WindowManager.LayoutParams lp = getWindow().getAttributes();
+                          lp.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE;
+                          getWindow().setAttributes(lp);
+                      } catch (Exception ignored) {
+                      }
+                  }
                   if (activeCookies != null) {
                       try {
                           activeCookies.flush();
