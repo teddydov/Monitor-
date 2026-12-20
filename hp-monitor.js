@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         COTK HP Monitor (Mobile)
 // @namespace    playcotk-hp-monitor
-// @version      3.3
-// @description  מוניטור חיים צף (מהיר) + תיקון זיהוי ושמירת AFK + תצוגת עדר + הפרדת דרגות (רגיל/סיוט/גיהנום) + רענון
+// @version      3.5
+// @description  מוניטור חיים צף + סינון דרגות בטבלה + שמות דמויות אוטומטיים + זיהוי מפלצות משופר + מאזן שיקויים + ריבוי משתמשים
 // @match        https://www.playcotk.com/*
 // @match        https://playcotk.com/*
 // @run-at       document-idle
@@ -120,9 +120,18 @@ try {
     return null;
   }
 
+  var detectedCharName = '';
+  var lastBannerName = '';
+  var lastBannerScan = 0;
+
   function parseCachedBs(raw, ctxObj) {
     if (typeof raw !== 'string' || raw.length <= 2) return null;
-    if (ctxObj) lastBsCtxDiff = detectDifficultyFromObj(ctxObj) || '';
+    if (ctxObj) {
+      lastBsCtxDiff = detectDifficultyFromObj(ctxObj) || '';
+      if (typeof ctxObj.name === 'string' && ctxObj.name.trim()) {
+        detectedCharName = ctxObj.name.trim();
+      }
+    }
     if (raw.length === lastBsLen && raw === lastBsRaw) return lastBsObj;
     try {
       lastBsObj = JSON.parse(raw);
@@ -134,9 +143,57 @@ try {
     }
   }
 
+  function cleanEncounterTitle(s) {
+    if (!s) return '';
+    var t = String(s)
+      .replace(/[\u200e\u200f\u00a0]/g, ' ')
+      .replace(/\s*[-–—]\s*(?:קרב\s*רב|קרב\s*עדר|קרב\s*בוס|קרב|עדר|בוס|battle|boss|horde|swarm)\s*$/i, '')
+      .replace(/\s*\[(?:סיוט|גיהנום|רגיל|nightmare|hell|normal)\]\s*$/i, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    return t;
+  }
+
+  function cleanExtractedLabel(s) {
+    if (!s) return '';
+    var t = String(s)
+      .replace(/[\u200e\u200f\u00a0]/g, ' ')
+      .replace(/שריון\s*[+\-]?\d+/g, ' ')
+      .replace(/armor\s*[+\-]?\d+/gi, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    return t;
+  }
+
+  // חילוץ שם רקורסיבי גם מתוך אלמנטים מקוננים (אייקונים + <span> כמו "🧚 פיות היער")
+  function collectReactText(node, depth) {
+    if (!node || depth > 6) return '';
+    if (typeof node === 'string') return node;
+    if (typeof node === 'number') return String(node);
+    if (Array.isArray(node)) {
+      var parts = [];
+      for (var i = 0; i < node.length; i++) {
+        var pt = collectReactText(node[i], depth + 1);
+        if (pt) parts.push(pt);
+      }
+      return parts.join(' ');
+    }
+    if (typeof node === 'object') {
+      var p = node.props;
+      if (!p) return '';
+      if (p.character && typeof p.character.name === 'string' && p.character.name.trim()) {
+        return p.character.name;
+      }
+      if (typeof p.title === 'string' && p.title.trim()) return p.title;
+      if (typeof p.name === 'string' && p.name.trim()) return p.name;
+      if (p.children !== undefined) return collectReactText(p.children, depth + 1);
+    }
+    return '';
+  }
+
   function extractName(lbl) {
     if (!lbl) return '???';
-    if (typeof lbl === 'string') return lbl;
+    if (typeof lbl === 'string') return cleanExtractedLabel(lbl) || '???';
     if (typeof lbl !== 'object') return String(lbl);
     var p = lbl.props;
     if (!p) return '???';
@@ -144,20 +201,77 @@ try {
     if (ch && ch.props && ch.props.character && ch.props.character.name) {
       return ch.props.character.name;
     }
-    if (Array.isArray(ch)) {
-      for (var i = 0; i < ch.length; i++) {
-        if (typeof ch[i] === 'string' && ch[i].length > 0) return ch[i];
-      }
-    }
-    if (typeof ch === 'string') return ch;
-    if (p.title) return p.title;
-    if (p.name) return p.name;
+    var txt = cleanExtractedLabel(collectReactText(lbl, 0));
+    if (txt && /[A-Za-z\u0590-\u05FF]/.test(txt)) return txt;
+    if (typeof p.title === 'string' && p.title.trim()) return p.title.trim();
+    if (typeof p.name === 'string' && p.name.trim()) return p.name.trim();
     return '???';
   }
 
   function getBaseName(label) {
-    var m = label.match(/^(.+?)\s*\d+\/\d+$/);
-    return m ? m[1].trim() : label.replace(/\s*\d+$/, '').trim();
+    var s = cleanExtractedLabel(label);
+    if (!s) return '???';
+    var m = s.match(/^(.+?)\s*\d+\/\d+$/);
+    return m ? m[1].trim() : s.replace(/\s*\d+$/, '').trim();
+  }
+
+  function isTruncatedName(s) {
+    return !s || s === '???' || /\.{2,}$|…$/.test(s);
+  }
+
+  var BANNER_BAD_RE = /שידור|בזמן שלא היית|לא היית כאן|מלחמת טירות|מציאה נדירה|רפא הכל|גלגל יוזמה|עצור אוטומטי|המתן לתורך|ברח|שריון|קרבות|ניסיון|זהב|Level|HP Monitor|מעקב AFK|גיהנום פי|סיוט פי|נכנס ל|יצא לקרב|שיגר על/i;
+
+  function findEncounterNameFromBs(bs) {
+    if (!bs || typeof bs !== 'object') return '';
+    var keys = ['encounterName', 'battleName', 'monsterName', 'enemyName', 'bossName', 'targetName', 'areaName', 'zoneName', 'locationName', 'title', 'name'];
+    for (var i = 0; i < keys.length; i++) {
+      var v = bs[keys[i]];
+      if (typeof v === 'string') {
+        var c = cleanEncounterTitle(v);
+        if (c.length >= 2 && c.length <= 42 && /[A-Za-z\u0590-\u05FF]/.test(c) && !BANNER_BAD_RE.test(c)) {
+          return c;
+        }
+      }
+    }
+    return '';
+  }
+
+  // קריאת שם האויב/המפגש המלא מכותרת הקרב העליונה (למשל "פיות היער - קרב רב" ← "פיות היער")
+  function readTopEncounterTitle(force) {
+    var now = Date.now();
+    if (!force && now - lastBannerScan < 2000) return lastBannerName;
+    lastBannerScan = now;
+    var best = '';
+    var bestScore = -1;
+    try {
+      var nodes = document.querySelectorAll('h1, h2, h3, header span, header div, [class*="title"], [class*="Title"], [class*="header"], [class*="Header"], [class*="zone"], [class*="Zone"], [class*="battle"], [class*="Battle"]');
+      var maxCheck = Math.min(nodes.length, 80);
+      for (var i = 0; i < maxCheck; i++) {
+        var el = nodes[i];
+        if (!el || (el.closest && el.closest('[data-cotkhp]'))) continue;
+        if (el.children && el.children.length > 2) continue;
+        var raw = (el.textContent || '').replace(/[\u200e\u200f\u00a0]/g, ' ').replace(/\s+/g, ' ').trim();
+        if (raw.length < 2 || raw.length > 46) continue;
+        if (BANNER_BAD_RE.test(raw)) continue;
+        if (!/[A-Za-z\u0590-\u05FF]/.test(raw)) continue;
+        if (/^\d+[\d.,:/%\s]*$/.test(raw)) continue;
+        var rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+        if (!rect || rect.height <= 0 || rect.width <= 30 || rect.top < 0 || rect.top > 135) continue;
+        var score = 10;
+        if (/[-–—]\s*(?:קרב|עדר|בוס)/.test(raw)) score += 30;
+        if (rect.top >= 10 && rect.top <= 95) score += 15;
+        if (rect.left > 30 && rect.right < window.innerWidth - 30) score += 10;
+        if (score > bestScore) {
+          var cleaned = cleanEncounterTitle(raw);
+          if (cleaned.length >= 2) {
+            bestScore = score;
+            best = cleaned;
+          }
+        }
+      }
+    } catch (e) {}
+    lastBannerName = best;
+    return best;
   }
 
   function mobMaxHp(m) {
@@ -362,6 +476,10 @@ try {
       }
       var tone = el.getAttribute('data-tone');
       if (!tone) {
+        if (label === '???') {
+          var domTxt = cleanExtractedLabel(el.textContent || '');
+          if (domTxt && /[A-Za-z\u0590-\u05FF]/.test(domTxt)) label = domTxt;
+        }
         baseName = getBaseName(label);
         enemies.push({ n: label, hp: cur, mx: mx, a: cur > 0 });
       } else {
@@ -372,6 +490,15 @@ try {
     var domEnemy = enemies.length === 1 ? enemies[0] : null;
     var battleKey = baseName + '|' + (domEnemy ? domEnemy.mx : enemies.length);
 
+    // אם השם מהסרגל התחתון חסר או קטוע ("פיות ה..."), קוראים את השם המלא מכותרת הקרב העליונה
+    if (enemies.length && isTruncatedName(baseName)) {
+      var topTitle = readTopEncounterTitle(false);
+      if (topTitle) {
+        baseName = topTitle;
+        if (domEnemy) domEnemy.n = topTitle;
+      }
+    }
+
     // כשהמוניטור כבוי או מכווץ – מדלגים לגמרי על battle_state ומזהים דרגה רק פעם אחת לקרב
     if (!needDetails) {
       var lightDiff = enemies.length ? getBattleDifficulty(first, null, battleKey, false) : '';
@@ -379,6 +506,13 @@ try {
     }
 
     var bs = findBattleState(first);
+    if (isTruncatedName(baseName)) {
+      var bsName = findEncounterNameFromBs(bs) || readTopEncounterTitle(false);
+      if (bsName) {
+        baseName = bsName;
+        if (domEnemy) domEnemy.n = bsName;
+      }
+    }
     var mobData = findMonsterArray(bs);
     var herd = null;
     var isHerdLabel = !!(domEnemy && /עדר|horde|swarm|pack/i.test(domEnemy.n));
@@ -463,9 +597,9 @@ try {
   }
 
   // ════════════════════════════════════════════════════════════
-  //  v3.3: תיקון זיהוי ושמירת הודעות AFK (תמיכה ב-Portals ועומק DOM מלא + טיימר מדויק)
+  //  v3.5: סינון דרגות בטבלה, שמות דמויות אוטומטיים, זיהוי שם אויב משופר ומאזן שיקויים לשעה
   // ════════════════════════════════════════════════════════════
-  var VERSION = '3.3';
+  var VERSION = '3.5';
   var LS = 'cotkhp_';
   function lsGet(k, d) {
     try { var v = localStorage.getItem(LS + k); return v === null ? d : JSON.parse(v); } catch (e) { return d; }
@@ -480,6 +614,7 @@ try {
   var enabled = lsGet('enabled', true);
   var collapsed = lsGet('collapsed', false);
   var sortMode = lsGet('sort', 'xp');
+  var diffFilter = lsGet('dfilt', 'all');
 
   // ── CSS (בידוד layout+paint למניעת כל השפעה על רינדור המשחק) ──
   var styleEl = document.createElement('style');
@@ -522,7 +657,23 @@ try {
     'border:2px solid #4ade80;display:flex;align-items:center;justify-content:center;font-size:17px;line-height:1}',
     '#cotkhp-dock .cx-b.off{border-color:rgba(212,175,55,.35);opacity:.45}',
     '#cotkhp-dock .cx-b[data-a=tbl]{border-color:rgba(212,175,55,.6)}',
+    '#cotkhp-dock .cx-b[data-a=acc]{border-color:rgba(192,132,252,.8)}',
     '#cotkhp-dock .cx-b[data-a=ref]{border-color:rgba(96,165,250,.75)}',
+    '#cotkhp-acc{position:fixed;left:8px;right:8px;bottom:14%;max-height:70vh;overflow:auto;z-index:100002;',
+    'background:rgba(10,8,5,.97);border:1px solid rgba(192,132,252,.65);border-radius:10px;padding:10px;',
+    'font:13px system-ui,sans-serif;color:#e8dcc8;direction:rtl;text-align:right;contain:layout style;display:none}',
+    '#cotkhp-acc .cx-h{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;font-size:14px;color:#e9d5ff}',
+    '#cotkhp-acc .cx-x{padding:2px 10px;cursor:pointer;font-size:16px;color:#e8dcc8}',
+    '#cotkhp-acc .cx-arow{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:9px 10px;',
+    'margin-bottom:6px;border-radius:8px;border:1px solid rgba(212,175,55,.28);background:rgba(255,255,255,.04);cursor:pointer}',
+    '#cotkhp-acc .cx-arow.act{border-color:#4ade80;background:rgba(74,222,128,.12)}',
+    '#cotkhp-acc .cx-aname{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:bold}',
+    '#cotkhp-acc .cx-atag{font-size:10px;color:#4ade80;margin-right:6px;font-weight:normal}',
+    '#cotkhp-acc .cx-aact{display:flex;align-items:center;gap:4px}',
+    '#cotkhp-acc .cx-abtn{padding:4px 8px;border-radius:8px;background:rgba(255,255,255,.07);font-size:13px;cursor:pointer}',
+    '#cotkhp-acc .cx-add{display:inline-block;padding:8px 14px;margin-top:6px;border-radius:16px;',
+    'border:1px solid rgba(192,132,252,.7);background:rgba(192,132,252,.22);color:#fff;font-size:12px;cursor:pointer}',
+    '#cotkhp-acc .cx-note{font-size:10px;color:#999;margin-top:8px;line-height:1.4}',
     '#cotkhp-tbl{position:fixed;left:4px;right:4px;bottom:4px;max-height:72vh;overflow:auto;z-index:100001;',
     'background:rgba(10,8,5,.97);border:1px solid rgba(212,175,55,.5);border-radius:8px;padding:8px;',
     'font:12px system-ui,sans-serif;color:#e8dcc8;direction:rtl;text-align:right;contain:layout style}',
@@ -537,7 +688,14 @@ try {
     'direction:rtl;text-align:right;display:none}',
     '#cotkhp-ask .cx-t{color:#f0c040;font-size:13px;margin-bottom:2px}',
     '#cotkhp-ask .cx-y,#cotkhp-edit .cx-y{background:rgba(212,175,55,.3);color:#fff}',
-    '#cotkhp-edit{position:fixed;left:8px;right:8px;top:14%;z-index:100004;background:rgba(14,11,7,.98);',
+    '#cotkhp-edit{position:fixed;left:8px;right:8px;bottom:10px;max-height:62vh;overflow:auto;z-index:100004;background:rgba(14,11,7,.98);',
+    '#cotkhp-tbl .cx-dfbar{display:flex;flex-wrap:wrap;gap:5px;margin:2px 0 4px}',
+    '#cotkhp-tbl .cx-df{display:inline-block;padding:4px 10px;border-radius:12px;font-size:11px;cursor:pointer;border:1px solid rgba(255,255,255,.2);background:rgba(255,255,255,.05);color:#ccc}',
+    '#cotkhp-tbl .cx-df.on{border-color:#f0c040;background:rgba(212,175,55,.28);color:#fff;font-weight:bold}',
+    '#cotkhp-tbl .cx-df[data-v="סיוט"].on{border-color:#c084fc;background:rgba(168,85,247,.32);color:#f3e8ff}',
+    '#cotkhp-tbl .cx-df[data-v="גיהנום"].on{border-color:#f87171;background:rgba(239,68,68,.32);color:#fee2e2}',
+    '#cotkhp-tbl .cx-pos{color:#4ade80}',
+    '#cotkhp-tbl .cx-neg{color:#f87171}',
     'border:1px solid #f0c040;border-radius:10px;padding:12px;font:13px system-ui,sans-serif;color:#e8dcc8;',
     'direction:rtl;text-align:right;display:none}',
     '#cotkhp-edit .cx-t{color:#f0c040;font-size:14px;font-weight:bold;margin-bottom:4px}',
@@ -647,13 +805,15 @@ try {
     }
   });
 
-  // ── הכפתורים הצפים (מוניטור, טבלה, רענון דף) ──
+  // ── הכפתורים הצפים (מוניטור, טבלה, משתמשים באפליקציה, רענון דף) ──
+  var hasAccBridge = !!(window.CotkAccounts && typeof window.CotkAccounts.getState === 'function');
   var dock = document.createElement('div');
   dock.id = 'cotkhp-dock';
   dock.setAttribute('data-cotkhp', '1');
   dock.innerHTML =
     '<div class="cx-b" data-a="mon" title="הפעל/כבה מוניטור">\u2764\uFE0F</div>' +
     '<div class="cx-b" data-a="tbl" title="טבלת AFK">\uD83D\uDCCA</div>' +
+    (hasAccBridge ? '<div class="cx-b" data-a="acc" title="החלפת משתמשים">\uD83D\uDC65</div>' : '') +
     '<div class="cx-b" data-a="ref" title="רענון דף">\uD83D\uDD04</div>';
   document.body.appendChild(dock);
   var dockMon = dock.querySelector('[data-a=mon]');
@@ -679,6 +839,8 @@ try {
       toast(enabled ? 'מוניטור חיים פעיל – יופיע בזמן קרב' : 'מוניטור חיים כבוי – לא יופיע עד שתלחץ שוב', 2200);
     } else if (a === 'tbl') {
       toggleTbl();
+    } else if (a === 'acc') {
+      toggleAcc();
     } else if (a === 'ref') {
       toast('מרענן דף...', 1500);
       setTimeout(function () { window.location.reload(); }, 150);
@@ -737,10 +899,16 @@ try {
   function pad(n) { return (n < 10 ? '0' : '') + n; }
   function fmtN(n) {
     n = Math.round(n || 0);
-    if (n >= 1e9) return (n / 1e9).toFixed(2) + 'B';
-    if (n >= 1e6) return (n / 1e6).toFixed(2) + 'M';
-    if (n >= 1e4) return (n / 1e3).toFixed(1) + 'k';
-    return String(n);
+    var sign = n < 0 ? '-' : '';
+    var a = Math.abs(n);
+    if (a >= 1e9) return sign + (a / 1e9).toFixed(2) + 'B';
+    if (a >= 1e6) return sign + (a / 1e6).toFixed(2) + 'M';
+    if (a >= 1e4) return sign + (a / 1e3).toFixed(1) + 'k';
+    return sign + String(a);
+  }
+  function fmtSignedN(n) {
+    n = Math.round(n || 0);
+    return (n > 0 ? '+' : '') + fmtN(n);
   }
   function fmtD(s) {
     var h = Math.floor(s / 3600), m = Math.round((s % 3600) / 60);
@@ -777,6 +945,8 @@ try {
     return JSON.stringify({
       version: VERSION,
       detectedDiff: getBattleDifficulty(first, bs, 'dump', true),
+      topTitle: readTopEncounterTitle(true),
+      charName: detectedCharName,
       afkFound: !!afkEl,
       battle: battle,
       dom: dom,
@@ -1034,12 +1204,24 @@ try {
     return 'saved';
   }
   function handleReport(rep, raw) {
+    // אם אין שם אויב עדכני מהסרגל, מנסים לשלוף מיד מכותרת הקרב העליונה + הדרגה שעל המסך
+    if (!battle.sig || (Date.now() - battle.last) > rep.dur * 1000 + 600000) {
+      var banner = readTopEncounterTitle(true);
+      if (banner && goodName(banner)) {
+        var dNow = getBattleDifficulty(document.querySelector('[data-hp]'), null, 'afk|' + banner, true) || DIFF_NORM;
+        var nowT = Date.now();
+        battle = { sig: banner + ' (' + dNow + ')', base: banner, diff: dNow, first: nowT, last: nowT };
+        lsSet('battle', battle);
+        battleSaved = nowT;
+      }
+    }
     var run = makeRun(rep, raw);
     if (isDup(run)) return 'dup';
     var sure = !!run.src && (Date.now() - battle.last) <= run.dur * 1000 + 600000;
     if (!sure) {
+      var curDiff = getBattleDifficulty(document.querySelector('[data-hp]'), null, 'askdiff', true) || DIFF_NORM;
       var q = lsGet('nameq', []);
-      q.push({ run: run, guess: run.src });
+      q.push({ run: run, guess: run.src, diff: curDiff });
       lsSet('nameq', q);
       return 'name';
     }
@@ -1150,6 +1332,173 @@ try {
   }
   scheduleAfk(1500, true);
 
+  // ── ניהול והחלפת משתמשים (פרופילים מבודדים באפליקציית האנדרואיד) ──
+  var accEl = document.createElement('div');
+  accEl.id = 'cotkhp-acc';
+  accEl.setAttribute('data-cotkhp', '1');
+  document.body.appendChild(accEl);
+  var accOpen = false, delAccArmId = '', delAccArmAt = 0;
+
+  function getAccState() {
+    if (!hasAccBridge) return null;
+    try { return JSON.parse(window.CotkAccounts.getState()); } catch (e) { return null; }
+  }
+  var autoNamedForId = '';
+  function isDefaultAccName(name) {
+    var s = String(name || '').trim();
+    return !s || s === 'ראשי' || /^משתמש\s*\d+$/.test(s);
+  }
+  function tryAutoNameAccount(party) {
+    if (!hasAccBridge) return;
+    var cand = detectedCharName;
+    if (!cand && party && party.length > 0 && goodName(party[0].n)) {
+      cand = cleanName(party[0].n);
+    }
+    if (!cand || cand.length < 2 || isDefaultAccName(cand)) return;
+    var st = getAccState();
+    if (!st || !st.accounts || !st.activeId) return;
+    if (autoNamedForId === st.activeId) return;
+    for (var i = 0; i < st.accounts.length; i++) {
+      var a = st.accounts[i];
+      if (a.id === st.activeId) {
+        if (isDefaultAccName(a.name)) {
+          try {
+            window.CotkAccounts.renameAccount(a.id, cand);
+            autoNamedForId = st.activeId;
+            if (accOpen) renderAcc();
+          } catch (e) {}
+        } else {
+          autoNamedForId = st.activeId;
+        }
+        break;
+      }
+    }
+  }
+  function getActiveAccLabel() {
+    var st = getAccState();
+    if (!st || !st.accounts || st.accounts.length < 2) return '';
+    for (var i = 0; i < st.accounts.length; i++) {
+      if (st.accounts[i].id === st.activeId) return st.accounts[i].name || '';
+    }
+    return '';
+  }
+  function renderAcc() {
+    var st = getAccState();
+    var h = '<div class="cx-h"><b>\uD83D\uDC65 החלפת משתמשים</b><span class="cx-x" data-a="aclose">\u2715</span></div>';
+    if (!st || !st.supported) {
+      h += '<div class="cx-note" style="font-size:12px;color:#fca5a5">המכשיר שלך לא תומך בפרופילים מרובים ב-WebView. עדכן את "Android System WebView" בחנות Google Play ונסה שוב.</div>';
+      accEl.innerHTML = h;
+      return;
+    }
+    var list = st.accounts || [];
+    for (var i = 0; i < list.length; i++) {
+      var a = list[i];
+      var isAct = a.id === st.activeId;
+      var isDef = a.id === 'Default';
+      h += '<div class="cx-arow' + (isAct ? ' act' : '') + '" data-a="asw" data-v="' + esc(a.id) + '">' +
+        '<div class="cx-aname">' + esc(a.name) + (isAct ? '<span class="cx-atag">\u25CF פעיל</span>' : '') + '</div>' +
+        '<div class="cx-aact">' +
+          '<span class="cx-abtn" data-a="arnm" data-v="' + esc(a.id) + '" title="שנה שם">\u270F\uFE0F</span>' +
+          (!isDef ? '<span class="cx-abtn" data-a="adel" data-v="' + esc(a.id) + '" title="מחק משתמש">\uD83D\uDDD1</span>' : '') +
+        '</div></div>';
+    }
+    h += '<div><span class="cx-add" data-a="aadd">+ הוסף משתמש חדש</span></div>';
+    h += '<div class="cx-note">כל משתמש שומר התחברות, שמירות וטבלת AFK נפרדות לחלוטין. לחיצה על משתמש עוברת אליו מיד בלי להתנתק מהאחרים.</div>';
+    accEl.innerHTML = h;
+  }
+  function toggleAcc() {
+    if (!hasAccBridge) { toast('החלפת משתמשים זמינה באפליקציית האנדרואיד בלבד', 3000); return; }
+    if (tblOpen) { tblOpen = false; tb.style.display = 'none'; }
+    accOpen = !accOpen;
+    accEl.style.display = accOpen ? 'block' : 'none';
+    if (accOpen) renderAcc();
+  }
+  accEl.addEventListener('click', function (e) {
+    var el = e.target && e.target.closest ? e.target.closest('[data-a]') : null;
+    if (!el) return;
+    var a = el.getAttribute('data-a'), v = el.getAttribute('data-v');
+    if (a === 'aclose') {
+      toggleAcc();
+    } else if (a === 'aadd') {
+      var st = getAccState();
+      var nextNum = (st && st.accounts ? st.accounts.length : 1) + 1;
+      openEdit({
+        title: 'הוספת משתמש חדש',
+        sub: 'ייפתח מסך התחברות נקי למשתמש החדש. המשתמש הנוכחי יישאר מחובר ברקע.',
+        value: 'משתמש ' + nextNum,
+        okLabel: 'צור ועבור אליו',
+        skipLabel: 'ביטול',
+        hideDiff: true,
+        hideSug: true,
+        onOk: function (name) {
+          accOpen = false;
+          accEl.style.display = 'none';
+          toast('פותח משתמש חדש: ' + name + '...', 3000);
+          window.CotkAccounts.addAccount(name);
+        }
+      });
+    } else if (a === 'arnm') {
+      var st2 = getAccState();
+      var curName = '';
+      if (st2 && st2.accounts) {
+        for (var i = 0; i < st2.accounts.length; i++) {
+          if (st2.accounts[i].id === v) { curName = st2.accounts[i].name; break; }
+        }
+      }
+      openEdit({
+        title: 'שינוי שם משתמש',
+        sub: 'השם מוצג רק בתפריט החלפת המשתמשים ואינו משנה את שם הדמות במשחק.',
+        value: curName,
+        okLabel: 'שמור',
+        skipLabel: 'ביטול',
+        hideDiff: true,
+        hideSug: true,
+        onOk: function (name) {
+          window.CotkAccounts.renameAccount(v, name);
+          toast('השם עודכן ל-' + name, 2200);
+          renderAcc();
+        }
+      });
+    } else if (a === 'adel') {
+      var now = Date.now();
+      if (delAccArmId === v && now - delAccArmAt < 3500) {
+        delAccArmId = '';
+        delAccArmAt = 0;
+        var st3 = getAccState();
+        var deletingActive = !!(st3 && st3.activeId === v);
+        window.CotkAccounts.deleteAccount(v);
+        if (deletingActive) {
+          accOpen = false;
+          accEl.style.display = 'none';
+          toast('המשתמש נמחק – חוזר למשתמש הראשי...', 3000);
+        } else {
+          toast('המשתמש נמחק', 2200);
+          renderAcc();
+        }
+      } else {
+        delAccArmId = v;
+        delAccArmAt = now;
+        toast('לחץ שוב על 🗑 תוך 3 שניות למחיקת המשתמש והנתונים שלו', 3200);
+      }
+    } else if (a === 'asw') {
+      var st4 = getAccState();
+      if (st4 && st4.activeId === v) {
+        toast('אתה כבר במשתמש הזה', 1800);
+        return;
+      }
+      var targetName = '';
+      if (st4 && st4.accounts) {
+        for (var j = 0; j < st4.accounts.length; j++) {
+          if (st4.accounts[j].id === v) { targetName = st4.accounts[j].name; break; }
+        }
+      }
+      accOpen = false;
+      accEl.style.display = 'none';
+      toast('עובר אל ' + (targetName || 'המשתמש') + '...', 3000);
+      window.CotkAccounts.switchAccount(v);
+    }
+  });
+
   // ── טבלת AFK ──
   var tb = document.createElement('div');
   tb.id = 'cotkhp-tbl';
@@ -1158,14 +1507,36 @@ try {
   document.body.appendChild(tb);
   var tblOpen = false, openSrc = null, cur = [], clearArm = 0;
 
-  function mval(g, k) { return k.indexOf('o:') === 0 ? (g.other[k.slice(2)] || 0) : (g[k] || 0); }
+  var POT_KEY_RE = /שיקוי|potion/i;
+  var POT_SPENT_RE = /הוצא|נצרכ|used|spent|consumed/i;
+  function calcPotionsNet(oth) {
+    var net = 0, has = false;
+    var ks = Object.keys(oth || {});
+    for (var i = 0; i < ks.length; i++) {
+      var k = ks[i];
+      if (!POT_KEY_RE.test(k)) continue;
+      has = true;
+      var v = oth[k] || 0;
+      if (POT_SPENT_RE.test(k)) net -= v;
+      else net += v;
+    }
+    return { has: has, net: net };
+  }
+  function getSrcDiff(src) {
+    var m = String(src || '').match(/\((רגיל|סיוט|גיהנום)\)$/);
+    return m ? m[1] : '';
+  }
+  function mval(g, k) {
+    if (k === 'potnet') return g.potNet || 0;
+    return k.indexOf('o:') === 0 ? (g.other[k.slice(2)] || 0) : (g[k] || 0);
+  }
   function rate(g, k) { return g.dur > 0 ? mval(g, k) / g.dur * 3600 : 0; }
   function groups() {
     var map = {}, list = [];
     lsGet('runs', []).sort(byT).forEach(function (r) {
       var k = r.src || 'לא ידוע';
       var g = map[k];
-      if (!g) { g = map[k] = { src: k, rawSrc: r.src || '', n: 0, dur: 0, xp: 0, gold: 0, fights: 0, other: {}, last: 0, runs: [], win: {} }; list.push(g); }
+      if (!g) { g = map[k] = { src: k, rawSrc: r.src || '', n: 0, dur: 0, xp: 0, gold: 0, fights: 0, potNet: 0, hasPot: false, other: {}, last: 0, runs: [], win: {} }; list.push(g); }
       g.n++; g.runs.push(r);
       if (r.t > g.last) g.last = r.t;
     });
@@ -1173,46 +1544,73 @@ try {
       g.runs.slice(-WINDOW).forEach(function (r) {
         g.win[r.id] = true;
         g.dur += r.dur; g.xp += r.xp || 0; g.gold += r.gold || 0; g.fights += r.fights || 0;
+        var pn = calcPotionsNet(r.other);
+        if (pn.has) { g.hasPot = true; g.potNet += pn.net; }
         Object.keys(r.other || {}).forEach(function (l) { g.other[l] = (g.other[l] || 0) + r.other[l]; });
       });
     });
     return list;
   }
   function metricList() {
-    var cnt = {}, order = [];
+    var cnt = {}, order = [], hasAnyPot = false;
     lsGet('runs', []).forEach(function (r) {
-      Object.keys(r.other || {}).forEach(function (k) { if (!cnt[k]) { cnt[k] = 0; order.push(k); } cnt[k]++; });
+      Object.keys(r.other || {}).forEach(function (k) {
+        if (POT_KEY_RE.test(k)) hasAnyPot = true;
+        if (!cnt[k]) { cnt[k] = 0; order.push(k); }
+        cnt[k]++;
+      });
     });
     order.sort(function (a, b) { return cnt[b] - cnt[a]; });
-    return [['xp', 'ניסיון'], ['gold', 'זהב'], ['fights', 'קרבות']].concat(
-      order.slice(0, 6).map(function (k) { return ['o:' + k, k]; }));
+    var base = [['xp', 'ניסיון'], ['gold', 'זהב'], ['fights', 'קרבות']];
+    if (hasAnyPot) base.push(['potnet', 'מאזן שיקויים']);
+    return base.concat(order.slice(0, 6).map(function (k) { return ['o:' + k, k]; }));
   }
   function otherStr(oth) {
     var ks = Object.keys(oth || {}).slice(0, 6);
     return ks.map(function (k) { return ' · ' + esc(k) + ': ' + fmtN(oth[k]); }).join('');
   }
   function renderTbl() {
-    var gs = groups(), mets = metricList(), lbl = {};
+    var allGs = groups(), mets = metricList(), lbl = {};
     mets.forEach(function (m) { lbl[m[0]] = m[1]; });
     if (sortMode !== 'recent' && !lbl[sortMode]) sortMode = 'xp';
+    var dCounts = { all: allGs.length, 'רגיל': 0, 'סיוט': 0, 'גיהנום': 0 };
+    allGs.forEach(function (g) {
+      var d = getSrcDiff(g.src);
+      if (d && (d in dCounts)) dCounts[d]++;
+    });
+    if (diffFilter !== 'all' && !(diffFilter in dCounts)) diffFilter = 'all';
+    var gs = diffFilter === 'all' ? allGs : allGs.filter(function (g) { return getSrcDiff(g.src) === diffFilter; });
     var extra = (sortMode === 'xp' || sortMode === 'gold' || sortMode === 'recent') ? 'fights' : sortMode;
     gs.sort(function (a, b) { return sortMode === 'recent' ? b.last - a.last : rate(b, sortMode) - rate(a, sortMode); });
     cur = gs;
-    var h = '<div class="cx-h"><b>מעקב AFK (v' + VERSION + ')</b><span class="cx-x" data-a="close">\u2715</span></div><div>';
+    var accLabel = getActiveAccLabel();
+    var h = '<div class="cx-h"><b>מעקב AFK (v' + VERSION + (accLabel ? ' · ' + esc(accLabel) : '') + ')</b><span class="cx-x" data-a="close">\u2715</span></div>';
+    h += '<div class="cx-dfbar">' +
+      '<span class="cx-df' + (diffFilter === 'all' ? ' on' : '') + '" data-a="dfilt" data-v="all">הכל (' + dCounts.all + ')</span>' +
+      '<span class="cx-df' + (diffFilter === DIFF_NORM ? ' on' : '') + '" data-a="dfilt" data-v="' + DIFF_NORM + '">' + DIFF_NORM + (dCounts[DIFF_NORM] ? ' (' + dCounts[DIFF_NORM] + ')' : '') + '</span>' +
+      '<span class="cx-df' + (diffFilter === DIFF_NIGHT ? ' on' : '') + '" data-a="dfilt" data-v="' + DIFF_NIGHT + '">\uD83D\uDC80 ' + DIFF_NIGHT + (dCounts[DIFF_NIGHT] ? ' (' + dCounts[DIFF_NIGHT] + ')' : '') + '</span>' +
+      '<span class="cx-df' + (diffFilter === DIFF_HELL ? ' on' : '') + '" data-a="dfilt" data-v="' + DIFF_HELL + '">\uD83D\uDD25 ' + DIFF_HELL + (dCounts[DIFF_HELL] ? ' (' + dCounts[DIFF_HELL] + ')' : '') + '</span>' +
+      '</div><div>';
     mets.forEach(function (m) {
       h += '<span class="cx-c' + (sortMode === m[0] ? ' on' : '') + '" data-a="sort" data-v="' + esc(m[0]) + '">' + esc(m[1]) + "/ש׳</span>";
     });
     h += '<span class="cx-c' + (sortMode === 'recent' ? ' on' : '') + '" data-a="sort" data-v="recent">אחרונים</span></div>';
     h += '<div class="cx-n">ממוצע של ' + WINDOW + ' הריצות האחרונות לכל מפלצת ודרגה (משוקלל לפי משך) · ● = נספרת בממוצע</div>';
-    if (!gs.length) {
+    if (!allGs.length) {
       h += '<div class="cx-e">עדיין אין נתונים. כשתחזור מקרב AFK והמשחק יציג "בזמן שלא היית כאן" – הסיכום יישמר כאן אוטומטית (עם הפרדה בין רגיל, סיוט וגיהנום).</div>';
+    } else if (!gs.length) {
+      h += '<div class="cx-e">אין עדיין ריצות שמורות בדרגת <b>' + esc(diffFilter) + '</b>. לחץ על "הכל" כדי לראות את שאר הדרגות.</div>';
     } else {
       h += "<table><tr><th>מקור</th><th>זמן</th><th>ניסיון/ש׳</th><th>זהב/ש׳</th><th>" + esc(lbl[extra]) + "/ש׳</th></tr>";
       gs.forEach(function (g, i) {
         var best = i === 0 && sortMode !== 'recent';
+        var extraVal = rate(g, extra);
+        var extraHtml = extra === 'potnet'
+          ? (g.hasPot ? '<span class="' + (extraVal >= 0 ? 'cx-pos' : 'cx-neg') + '">' + fmtSignedN(extraVal) + '</span>' : '—')
+          : fmtN(extraVal);
         h += '<tr class="cx-g' + (best ? ' best' : '') + '" data-a="grp" data-v="' + i + '"><td>' + (best ? '\u2605 ' : '') +
           formatSrcHtml(g.src) + ' (' + (g.n > WINDOW ? WINDOW + '/' + g.n : g.n) + ')</td><td>' + fmtD(g.dur) + '</td><td>' + fmtN(rate(g, 'xp')) + '</td><td>' +
-          fmtN(rate(g, 'gold')) + '</td><td>' + fmtN(rate(g, extra)) + '</td></tr>';
+          fmtN(rate(g, 'gold')) + '</td><td>' + extraHtml + '</td></tr>';
         if (openSrc === g.src) {
           h += '<tr class="sub-bar"><td colspan="5"><span class="cx-rnm" data-a="rnmg" data-v="' + i + '">\u270F\uFE0F ' +
             (g.rawSrc ? 'שנה שם / דרגה' : 'מי האויב? תן שם') + '</span></td></tr>';
@@ -1231,6 +1629,7 @@ try {
     tb.innerHTML = h;
   }
   function toggleTbl() {
+    if (accOpen) { accOpen = false; accEl.style.display = 'none'; }
     tblOpen = !tblOpen;
     tb.style.display = tblOpen ? 'block' : 'none';
     if (tblOpen) {
@@ -1261,6 +1660,7 @@ try {
     if (!el) return;
     var a = el.getAttribute('data-a'), v = el.getAttribute('data-v');
     if (a === 'close') toggleTbl();
+    else if (a === 'dfilt') { diffFilter = v; lsSet('dfilt', v); openSrc = null; renderTbl(); }
     else if (a === 'sort') { sortMode = v; lsSet('sort', v); renderTbl(); }
     else if (a === 'grp') { var g = cur[+v]; if (g) { openSrc = openSrc === g.src ? null : g.src; renderTbl(); } }
     else if (a === 'rnmg') {
@@ -1377,11 +1777,13 @@ try {
     var h = '<div class="cx-t">' + esc(cfg.title) + '</div>';
     if (cfg.sub) h += '<div class="cx-s">' + esc(cfg.sub) + '</div>';
     h += '<input type="text" dir="auto" maxlength="48" id="cotkhp-edit-in" value="' + esc(cfg.value || '') + '" placeholder="הקלד שם…">';
-    h += '<div class="cx-dbar"><span style="font-size:11px;color:#999">דרגה:</span>' +
-      '<span class="cx-dchip cx-db-norm" data-a="ediff" data-v="' + DIFF_NORM + '">' + DIFF_NORM + '</span>' +
-      '<span class="cx-dchip cx-db-night" data-a="ediff" data-v="' + DIFF_NIGHT + '">\uD83D\uDC80 ' + DIFF_NIGHT + '</span>' +
-      '<span class="cx-dchip cx-db-hell" data-a="ediff" data-v="' + DIFF_HELL + '">\uD83D\uDD25 ' + DIFF_HELL + '</span></div>';
-    var names = knownNames().filter(function (n) { return n !== cfg.value; }).slice(0, 12);
+    if (!cfg.hideDiff) {
+      h += '<div class="cx-dbar"><span style="font-size:11px;color:#999">דרגה:</span>' +
+        '<span class="cx-dchip cx-db-norm" data-a="ediff" data-v="' + DIFF_NORM + '">' + DIFF_NORM + '</span>' +
+        '<span class="cx-dchip cx-db-night" data-a="ediff" data-v="' + DIFF_NIGHT + '">\uD83D\uDC80 ' + DIFF_NIGHT + '</span>' +
+        '<span class="cx-dchip cx-db-hell" data-a="ediff" data-v="' + DIFF_HELL + '">\uD83D\uDD25 ' + DIFF_HELL + '</span></div>';
+    }
+    var names = cfg.hideSug ? [] : knownNames().filter(function (n) { return n !== cfg.value; }).slice(0, 12);
     if (names.length) {
       h += '<div class="cx-sub2">או בחר מהקיימים:</div><div class="cx-sug">';
       names.forEach(function (n) { h += '<span class="cx-chip" data-a="echip" data-v="' + esc(n) + '">' + esc(n) + '</span>'; });
@@ -1442,12 +1844,17 @@ try {
     var q = lsGet('nameq', []);
     if (!q.length) return;
     var p = q[0];
+    var defDiff = p.diff || '';
     openEdit({
       title: p.guess ? 'לאיזה אויב שייכת הריצה? (לא בטוח)' : 'לא זיהיתי את האויב',
       sub: 'AFK של ' + fmtD(p.run.dur) + ' · ' + fmtN(p.run.xp) + ' ניסיון · ' + fmtN(p.run.gold) + ' זהב' +
+        (defDiff ? ' · דרגה שזוהתה: ' + defDiff : '') +
         (p.guess ? ' · הניחוש שלי: ' + p.guess : '') + (q.length > 1 ? ' · (+' + (q.length - 1) + ' ממתינים)' : ''),
       value: p.guess || '', okLabel: 'שמור בשם הזה', skipLabel: 'דלג (לא ידוע)',
-      onOk: function (name) { resolveName(p.run.id, name); },
+      onOk: function (name) {
+        if (defDiff && !DIFF_SUFFIX_RE.test(name)) name = applyDiffToName(name, defDiff);
+        resolveName(p.run.id, name);
+      },
       onSkip: function () { resolveName(p.run.id, ''); }
     });
   }
@@ -1475,6 +1882,7 @@ try {
     }
     empty = 0;
     noteBattle(data);
+    tryAutoNameAccount(data.party);
     if (!enabled) { hideMon(); return true; }
     if (!collapsed) {
       var html = '';
@@ -1556,7 +1964,7 @@ try {
       window.removeEventListener('focus', onFocus);
       document.removeEventListener('pointerdown', onTouch, true);
       document.removeEventListener('visibilitychange', onVis);
-      [o, dock, tb, tt, ask, edit, styleEl].forEach(function (n) { if (n && n.remove) n.remove(); });
+      [o, dock, accEl, tb, tt, ask, edit, styleEl].forEach(function (n) { if (n && n.remove) n.remove(); });
       delete window.__mobHpOverlay;
     }
   };
@@ -1566,7 +1974,7 @@ try {
     var b = document.createElement('div');
     b.setAttribute('data-cotkhp', '1');
     b.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:2147483647;background:#7f1d1d;color:#fff;font:12px/1.4 sans-serif;padding:6px 10px;direction:ltr;word-break:break-all';
-    b.textContent = 'COTK HP v3.3 load error: ' + (err && err.message ? err.message : err);
+    b.textContent = 'COTK HP v3.5 load error: ' + (err && err.message ? err.message : err);
     (document.body || document.documentElement).appendChild(b);
   } catch (e2) {}
 }
