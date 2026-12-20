@@ -15,7 +15,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Unpack project.zip, lock signing key and portrait orientation
+      - name: Unpack project.zip, enable multi-account profiles and lock signing key
         run: |
           unzip -q -o project.zip -d _build
           if [ -f hp-monitor.js ]; then
@@ -30,10 +30,15 @@ jobs:
             exit 1
           fi
           SCRIPT_VER=$( (grep -m1 -oE '@version[[:space:]]+[0-9]+(\.[0-9]+)*' _build/app/src/main/assets/hp-monitor.js || true) | awk '{print $2}' )
-          SCRIPT_VER="${SCRIPT_VER:-3.2}"
+          SCRIPT_VER="${SCRIPT_VER:-3.5}"
           VER_CODE=$(( $(date +%s) / 10 ))
           echo "SCRIPT_VER=$SCRIPT_VER" >> "$GITHUB_ENV"
           echo "VER_CODE=$VER_CODE" >> "$GITHUB_ENV"
+          cat > _build/gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          EOF
           cat > _build/app/src/main/AndroidManifest.xml <<'EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
@@ -61,6 +66,439 @@ jobs:
               </application>
           </manifest>
           EOF
+          cat > _build/app/src/main/java/com/cotk/hpmonitor/MainActivity.java <<'JAVAEOF'
+          package com.cotk.hpmonitor;
+
+          import android.annotation.SuppressLint;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.graphics.Bitmap;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.view.ViewGroup;
+          import android.webkit.CookieManager;
+          import android.webkit.JavascriptInterface;
+          import android.webkit.WebChromeClient;
+          import android.webkit.WebResourceRequest;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          import android.widget.FrameLayout;
+
+          import androidx.webkit.Profile;
+          import androidx.webkit.ProfileStore;
+          import androidx.webkit.WebViewCompat;
+          import androidx.webkit.WebViewFeature;
+
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+
+          import java.io.ByteArrayOutputStream;
+          import java.io.InputStream;
+          import java.nio.charset.StandardCharsets;
+          import java.util.ArrayList;
+          import java.util.List;
+
+          public class MainActivity extends Activity {
+
+              private static final String START_URL = "https://www.playcotk.com/?lang=he";
+              private static final String GAME_HOST = "playcotk.com";
+              private static final String SCRIPT_ASSET = "hp-monitor.js";
+
+              private static final String PREFS_NAME = "cotk_accounts";
+              private static final String KEY_ACCOUNTS = "accounts_json";
+              private static final String KEY_ACTIVE = "active_id";
+              private static final String DEFAULT_LABEL = "\u05E8\u05D0\u05E9\u05D9"; // Primary
+              private static final String USER_PREFIX = "\u05DE\u05E9\u05EA\u05DE\u05E9 "; // User
+
+              private static class AccountItem {
+                  final String id;
+                  String name;
+
+                  AccountItem(String id, String name) {
+                      this.id = id;
+                      this.name = name;
+                  }
+              }
+
+              private FrameLayout rootContainer;
+              private WebView webView;
+              private CookieManager activeCookies;
+              private String hpScript = "";
+              private boolean multiProfileSupported = false;
+
+              private final Handler mainHandler = new Handler(Looper.getMainLooper());
+              private final Object accountsLock = new Object();
+              private final List<AccountItem> accounts = new ArrayList<>();
+              private String activeProfileId = Profile.DEFAULT_PROFILE_NAME;
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+
+                  hpScript = readAsset(SCRIPT_ASSET);
+                  multiProfileSupported = WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE);
+
+                  loadAccounts();
+                  if (!multiProfileSupported) {
+                      activeProfileId = Profile.DEFAULT_PROFILE_NAME;
+                  }
+
+                  rootContainer = new FrameLayout(this);
+                  rootContainer.setLayoutParams(new ViewGroup.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT,
+                          ViewGroup.LayoutParams.MATCH_PARENT));
+                  setContentView(rootContainer);
+
+                  createAndLoadWebView(activeProfileId);
+              }
+
+              @SuppressLint({"SetJavaScriptEnabled", "JavascriptInterface"})
+              private void createAndLoadWebView(String profileId) {
+                  WebView wv = new WebView(this);
+                  wv.setLayoutParams(new FrameLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT,
+                          ViewGroup.LayoutParams.MATCH_PARENT));
+
+                  boolean useCustomProfile = multiProfileSupported && !Profile.DEFAULT_PROFILE_NAME.equals(profileId);
+                  if (useCustomProfile) {
+                      WebViewCompat.setProfile(wv, profileId);
+                  }
+
+                  WebSettings settings = wv.getSettings();
+                  settings.setJavaScriptEnabled(true);
+                  settings.setDomStorageEnabled(true);
+                  settings.setDatabaseEnabled(true);
+                  settings.setMediaPlaybackRequiresUserGesture(false);
+
+                  CookieManager cookies = useCustomProfile
+                          ? WebViewCompat.getProfile(wv).getCookieManager()
+                          : CookieManager.getInstance();
+                  cookies.setAcceptCookie(true);
+                  cookies.setAcceptThirdPartyCookies(wv, true);
+                  activeCookies = cookies;
+
+                  wv.addJavascriptInterface(new AccountBridge(), "CotkAccounts");
+                  wv.setWebChromeClient(new WebChromeClient() {
+                      @Override
+                      public Bitmap getDefaultVideoPoster() {
+                          return Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888);
+                      }
+                  });
+                  wv.setWebViewClient(new WebViewClient() {
+
+                      @Override
+                      public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                          Uri uri = request.getUrl();
+                          String scheme = uri.getScheme();
+                          if ("http".equals(scheme) || "https".equals(scheme)) {
+                              return false;
+                          }
+                          try {
+                              startActivity(new Intent(Intent.ACTION_VIEW, uri));
+                          } catch (Exception ignored) {
+                          }
+                          return true;
+                      }
+
+                      @Override
+                      public void onPageFinished(WebView view, String url) {
+                          super.onPageFinished(view, url);
+                          injectHpMonitor(view, url);
+                      }
+                  });
+
+                  rootContainer.removeAllViews();
+                  rootContainer.addView(wv);
+                  webView = wv;
+                  wv.loadUrl(START_URL);
+              }
+
+              private void switchProfileOnUi(String profileId) {
+                  if (activeCookies != null) {
+                      try {
+                          activeCookies.flush();
+                      } catch (Exception ignored) {
+                      }
+                  }
+                  if (webView != null) {
+                      WebView old = webView;
+                      webView = null;
+                      try {
+                          old.setWebViewClient(new WebViewClient());
+                          old.stopLoading();
+                          old.removeJavascriptInterface("CotkAccounts");
+                          rootContainer.removeView(old);
+                          old.destroy();
+                      } catch (Exception ignored) {
+                      }
+                  }
+                  createAndLoadWebView(profileId);
+              }
+
+              private void loadAccounts() {
+                  synchronized (accountsLock) {
+                      accounts.clear();
+                      SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+                      String raw = prefs.getString(KEY_ACCOUNTS, "");
+                      boolean hasDefault = false;
+                      if (raw != null && !raw.isEmpty()) {
+                          try {
+                              JSONArray arr = new JSONArray(raw);
+                              for (int i = 0; i < arr.length(); i++) {
+                                  JSONObject o = arr.optJSONObject(i);
+                                  if (o == null) continue;
+                                  String id = o.optString("id", "").trim();
+                                  String name = o.optString("name", "").trim();
+                                  if (id.isEmpty()) continue;
+                                  if (name.isEmpty()) {
+                                      name = Profile.DEFAULT_PROFILE_NAME.equals(id)
+                                              ? DEFAULT_LABEL
+                                              : (USER_PREFIX + (accounts.size() + 1));
+                                  }
+                                  if (Profile.DEFAULT_PROFILE_NAME.equals(id)) hasDefault = true;
+                                  accounts.add(new AccountItem(id, name));
+                              }
+                          } catch (Exception ignored) {
+                          }
+                      }
+                      if (!hasDefault) {
+                          accounts.add(0, new AccountItem(Profile.DEFAULT_PROFILE_NAME, DEFAULT_LABEL));
+                      }
+                      String savedActive = prefs.getString(KEY_ACTIVE, Profile.DEFAULT_PROFILE_NAME);
+                      activeProfileId = hasAccountLocked(savedActive) ? savedActive : Profile.DEFAULT_PROFILE_NAME;
+                      saveAccountsLocked();
+                  }
+              }
+
+              private boolean hasAccountLocked(String id) {
+                  if (id == null) return false;
+                  for (AccountItem item : accounts) {
+                      if (item.id.equals(id)) return true;
+                  }
+                  return false;
+              }
+
+              private void saveAccountsLocked() {
+                  try {
+                      JSONArray arr = new JSONArray();
+                      for (AccountItem item : accounts) {
+                          JSONObject o = new JSONObject();
+                          o.put("id", item.id);
+                          o.put("name", item.name);
+                          arr.put(o);
+                      }
+                      getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                              .edit()
+                              .putString(KEY_ACCOUNTS, arr.toString())
+                              .putString(KEY_ACTIVE, activeProfileId)
+                              .apply();
+                  } catch (Exception ignored) {
+                  }
+              }
+
+              private String getStateJson() {
+                  synchronized (accountsLock) {
+                      try {
+                          JSONObject root = new JSONObject();
+                          root.put("supported", multiProfileSupported);
+                          root.put("activeId", activeProfileId);
+                          JSONArray arr = new JSONArray();
+                          for (AccountItem item : accounts) {
+                              JSONObject o = new JSONObject();
+                              o.put("id", item.id);
+                              o.put("name", item.name);
+                              arr.put(o);
+                          }
+                          root.put("accounts", arr);
+                          return root.toString();
+                      } catch (Exception e) {
+                          return "{\"supported\":false,\"activeId\":\"Default\",\"accounts\":[]}";
+                      }
+                  }
+              }
+
+              private static String sanitizeName(String raw, String fallback) {
+                  if (raw == null) return fallback;
+                  String clean = raw.replaceAll("\\s+", " ").trim();
+                  if (clean.length() > 32) clean = clean.substring(0, 32).trim();
+                  return clean.isEmpty() ? fallback : clean;
+              }
+
+              private class AccountBridge {
+                  @JavascriptInterface
+                  public boolean isSupported() {
+                      return multiProfileSupported;
+                  }
+
+                  @JavascriptInterface
+                  public String getState() {
+                      return getStateJson();
+                  }
+
+                  @JavascriptInterface
+                  public String addAccount(String rawName) {
+                      if (!multiProfileSupported) return getStateJson();
+                      final String newId;
+                      synchronized (accountsLock) {
+                          String name = sanitizeName(rawName, USER_PREFIX + (accounts.size() + 1));
+                          newId = "u_" + System.currentTimeMillis() + "_" + accounts.size();
+                          accounts.add(new AccountItem(newId, name));
+                          activeProfileId = newId;
+                          saveAccountsLocked();
+                      }
+                      mainHandler.post(new Runnable() {
+                          @Override
+                          public void run() {
+                              switchProfileOnUi(newId);
+                          }
+                      });
+                      return getStateJson();
+                  }
+
+                  @JavascriptInterface
+                  public boolean switchAccount(final String id) {
+                      if (!multiProfileSupported || id == null) return false;
+                      synchronized (accountsLock) {
+                          if (!hasAccountLocked(id) || id.equals(activeProfileId)) return false;
+                          activeProfileId = id;
+                          saveAccountsLocked();
+                      }
+                      mainHandler.post(new Runnable() {
+                          @Override
+                          public void run() {
+                              switchProfileOnUi(id);
+                          }
+                      });
+                      return true;
+                  }
+
+                  @JavascriptInterface
+                  public String renameAccount(String id, String rawName) {
+                      if (id == null) return getStateJson();
+                      synchronized (accountsLock) {
+                          for (AccountItem item : accounts) {
+                              if (item.id.equals(id)) {
+                                  item.name = sanitizeName(rawName, item.name);
+                                  saveAccountsLocked();
+                                  break;
+                              }
+                          }
+                      }
+                      return getStateJson();
+                  }
+
+                  @JavascriptInterface
+                  public String deleteAccount(final String id) {
+                      if (!multiProfileSupported || id == null || Profile.DEFAULT_PROFILE_NAME.equals(id)) {
+                          return getStateJson();
+                      }
+                      final boolean wasActive;
+                      synchronized (accountsLock) {
+                          boolean removed = false;
+                          for (int i = 0; i < accounts.size(); i++) {
+                              if (accounts.get(i).id.equals(id)) {
+                                  accounts.remove(i);
+                                  removed = true;
+                                  break;
+                              }
+                          }
+                          if (!removed) return getStateJson();
+                          wasActive = id.equals(activeProfileId);
+                          if (wasActive) {
+                              activeProfileId = Profile.DEFAULT_PROFILE_NAME;
+                          }
+                          saveAccountsLocked();
+                      }
+                      mainHandler.post(new Runnable() {
+                          @Override
+                          public void run() {
+                              if (wasActive) {
+                                  switchProfileOnUi(Profile.DEFAULT_PROFILE_NAME);
+                              }
+                              mainHandler.postDelayed(new Runnable() {
+                                  @Override
+                                  public void run() {
+                                      try {
+                                          ProfileStore.getInstance().deleteProfile(id);
+                                      } catch (Exception ignored) {
+                                      }
+                                  }
+                              }, 400);
+                          }
+                      });
+                      return getStateJson();
+                  }
+              }
+
+              /** Runs the HP Monitor script inside the game page (only on the game's own domain). */
+              private void injectHpMonitor(WebView view, String url) {
+                  if (url == null || hpScript.isEmpty()) return;
+                  String host = Uri.parse(url).getHost();
+                  if (host == null) return;
+                  if (host.equals(GAME_HOST) || host.endsWith("." + GAME_HOST)) {
+                      view.evaluateJavascript(hpScript, null);
+                  }
+              }
+
+              private String readAsset(String name) {
+                  try (InputStream in = getAssets().open(name)) {
+                      ByteArrayOutputStream out = new ByteArrayOutputStream();
+                      byte[] buf = new byte[8192];
+                      int n;
+                      while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                      return new String(out.toByteArray(), StandardCharsets.UTF_8);
+                  } catch (Exception e) {
+                      return "";
+                  }
+              }
+
+              @Override
+              public void onBackPressed() {
+                  if (webView != null && webView.canGoBack()) {
+                      webView.goBack();
+                  } else {
+                      super.onBackPressed();
+                  }
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  if (webView != null) webView.onResume();
+              }
+
+              @Override
+              protected void onPause() {
+                  if (activeCookies != null) {
+                      try {
+                          activeCookies.flush();
+                      } catch (Exception ignored) {
+                      }
+                  }
+                  if (webView != null) webView.onPause();
+                  super.onPause();
+              }
+
+              @Override
+              protected void onDestroy() {
+                  if (activeCookies != null) {
+                      try {
+                          activeCookies.flush();
+                      } catch (Exception ignored) {
+                      }
+                  }
+                  if (webView != null) {
+                      webView.destroy();
+                      webView = null;
+                  }
+                  super.onDestroy();
+              }
+          }
+          JAVAEOF
           cat > _build/app/build.gradle <<EOF
           plugins {
               id 'com.android.application'
@@ -100,6 +538,10 @@ jobs:
                   sourceCompatibility JavaVersion.VERSION_17
                   targetCompatibility JavaVersion.VERSION_17
               }
+          }
+
+          dependencies {
+              implementation 'androidx.webkit:webkit:1.11.0'
           }
           EOF
 
