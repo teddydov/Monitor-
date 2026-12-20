@@ -30,7 +30,7 @@ jobs:
             exit 1
           fi
           SCRIPT_VER=$( (grep -m1 -oE '@version[[:space:]]+[0-9]+(\.[0-9]+)*' _build/app/src/main/assets/hp-monitor.js || true) | awk '{print $2}' )
-          SCRIPT_VER="${SCRIPT_VER:-3.5}"
+          SCRIPT_VER="${SCRIPT_VER:-3.6}"
           VER_CODE=$(( $(date +%s) / 10 ))
           echo "SCRIPT_VER=$SCRIPT_VER" >> "$GITHUB_ENV"
           echo "VER_CODE=$VER_CODE" >> "$GITHUB_ENV"
@@ -78,7 +78,10 @@ jobs:
           import android.os.Bundle;
           import android.os.Handler;
           import android.os.Looper;
+          import android.os.SystemClock;
+          import android.view.MotionEvent;
           import android.view.ViewGroup;
+          import android.view.WindowManager;
           import android.webkit.CookieManager;
           import android.webkit.JavascriptInterface;
           import android.webkit.WebChromeClient;
@@ -218,6 +221,10 @@ jobs:
               }
 
               private void switchProfileOnUi(String profileId) {
+                  try {
+                      getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  } catch (Exception ignored) {
+                  }
                   if (activeCookies != null) {
                       try {
                           activeCookies.flush();
@@ -431,6 +438,59 @@ jobs:
                           }
                       });
                       return getStateJson();
+                  }
+
+                  @JavascriptInterface
+                  public void tap(final float xRatio, final float yRatio) {
+                      mainHandler.post(new Runnable() {
+                          @Override
+                          public void run() {
+                              if (webView == null) return;
+                              int w = webView.getWidth();
+                              int h = webView.getHeight();
+                              if (w <= 0 || h <= 0) return;
+                              final float x = Math.max(1f, Math.min(w - 1f, w * xRatio));
+                              final float y = Math.max(1f, Math.min(h - 1f, h * yRatio));
+                              final long downTime = SystemClock.uptimeMillis();
+                              try {
+                                  MotionEvent down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x, y, 0);
+                                  webView.dispatchTouchEvent(down);
+                                  down.recycle();
+                              } catch (Exception ignored) {
+                                  return;
+                              }
+                              mainHandler.postDelayed(new Runnable() {
+                                  @Override
+                                  public void run() {
+                                      if (webView == null) return;
+                                      long upTime = SystemClock.uptimeMillis();
+                                      try {
+                                          MotionEvent up = MotionEvent.obtain(downTime, upTime, MotionEvent.ACTION_UP, x, y, 0);
+                                          webView.dispatchTouchEvent(up);
+                                          up.recycle();
+                                      } catch (Exception ignored) {
+                                      }
+                                  }
+                              }, 45);
+                          }
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public void setKeepScreenOn(final boolean keep) {
+                      mainHandler.post(new Runnable() {
+                          @Override
+                          public void run() {
+                              try {
+                                  if (keep) {
+                                      getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                                  } else {
+                                      getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                                  }
+                              } catch (Exception ignored) {
+                              }
+                          }
+                      });
                   }
               }
 
