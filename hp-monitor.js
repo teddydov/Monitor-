@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         COTK HP Monitor (Mobile)
 // @namespace    playcotk-hp-monitor
-// @version      3.6
-// @description  מוניטור חיים צף + מסלול לחיצות אוטומטי (אוטומט ← ×1 ← המתנה לניצחון) + סינון דרגות + ריבוי משתמשים + AFK
+// @version      3.7
+// @description  מוניטור חיים צף + תיקון מסלול לחיצות אוטומטי (זיהוי גם כפתורי div/React ולחיצה אמינה) + סינון דרגות + משתמשים + AFK
 // @match        https://www.playcotk.com/*
 // @match        https://playcotk.com/*
 // @run-at       document-idle
@@ -597,9 +597,9 @@ try {
   }
 
   // ════════════════════════════════════════════════════════════
-  //  v3.6: מסלול לחיצות קבוע (אוטומט ← ×1 ← המתנה להופעה מלאה של מסך הניצחון) + השארת מסך דולק
+  //  v3.7: תיקון מסלול לחיצות אוטומטי (זיהוי כפתורים גמיש, לחיצת DOM+React ישירה, תיקון CSS ואבחון חי)
   // ════════════════════════════════════════════════════════════
-  var VERSION = '3.6';
+  var VERSION = '3.7';
   var LS = 'cotkhp_';
   function lsGet(k, d) {
     try { var v = localStorage.getItem(LS + k); return v === null ? d : JSON.parse(v); } catch (e) { return d; }
@@ -709,7 +709,6 @@ try {
     'direction:rtl;text-align:right;display:none}',
     '#cotkhp-ask .cx-t{color:#f0c040;font-size:13px;margin-bottom:2px}',
     '#cotkhp-ask .cx-y,#cotkhp-edit .cx-y{background:rgba(212,175,55,.3);color:#fff}',
-    '#cotkhp-edit{position:fixed;left:8px;right:8px;bottom:10px;max-height:62vh;overflow:auto;z-index:100004;background:rgba(14,11,7,.98);',
     '#cotkhp-tbl .cx-dfbar{display:flex;flex-wrap:wrap;gap:5px;margin:2px 0 4px}',
     '#cotkhp-tbl .cx-df{display:inline-block;padding:4px 10px;border-radius:12px;font-size:11px;cursor:pointer;border:1px solid rgba(255,255,255,.2);background:rgba(255,255,255,.05);color:#ccc}',
     '#cotkhp-tbl .cx-df.on{border-color:#f0c040;background:rgba(212,175,55,.28);color:#fff;font-weight:bold}',
@@ -717,6 +716,7 @@ try {
     '#cotkhp-tbl .cx-df[data-v="גיהנום"].on{border-color:#f87171;background:rgba(239,68,68,.32);color:#fee2e2}',
     '#cotkhp-tbl .cx-pos{color:#4ade80}',
     '#cotkhp-tbl .cx-neg{color:#f87171}',
+    '#cotkhp-edit{position:fixed;left:8px;right:8px;bottom:10px;max-height:62vh;overflow:auto;z-index:100004;background:rgba(14,11,7,.98);',
     'border:1px solid #f0c040;border-radius:10px;padding:12px;font:13px system-ui,sans-serif;color:#e8dcc8;',
     'direction:rtl;text-align:right;display:none}',
     '#cotkhp-edit .cx-t{color:#f0c040;font-size:14px;font-weight:bold;margin-bottom:4px}',
@@ -1549,7 +1549,7 @@ try {
   if (typeof autoCfg.limit !== 'number' || autoCfg.limit < 0) autoCfg.limit = 0;
   if (typeof autoCfg.keepAwake !== 'boolean') autoCfg.keepAwake = true;
 
-  var autoState = 'idle'; // idle | scan | wait_victory | after_auto | after_count | in_battle
+  var autoState = 'idle'; // idle | scan | wait_victory | after_auto | ready_count | after_count | in_battle | in_battle_last
   var autoStatus = 'כבוי';
   var autoCycles = 0;
   var vicStableText = '';
@@ -1557,6 +1557,7 @@ try {
   var autoPhaseAt = 0;
   var lastClickedVicSig = '';
   var sawVictoryGone = true;
+  var autoTapAttempts = 0;
 
   function setScreenAwake(on) {
     try {
@@ -1566,12 +1567,22 @@ try {
     } catch (e) {}
   }
 
+  // ניקוי טקסט כפתור: שומר עברית, אנגלית, ספרות וסימני כפל, ומסיר אמוג'י/תווי כיווניות
   function normBtnTxt(el) {
     if (!el) return '';
     return String(el.textContent || '')
-      .replace(/[\u200e\u200f\u00a0\uFE0F\u2694\uD83D\uDDE1]/g, ' ')
+      .replace(/[\u200e\u200f\u00a0\uFE0F]/g, ' ')
+      .replace(/[^\u0590-\u05FFA-Za-z0-9xX×✕✖⨯*\s]/g, ' ')
       .replace(/\s+/g, ' ')
       .trim();
+  }
+
+  function hasReactClick(el) {
+    if (!el) return false;
+    var fk = getFiberKey(el);
+    if (!fk || !el[fk]) return false;
+    var p = el[fk].memoizedProps || el[fk].pendingProps;
+    return !!(p && (typeof p.onClick === 'function' || typeof p.onPointerDown === 'function' || typeof p.onTouchEnd === 'function'));
   }
 
   function isVisibleClickable(el) {
@@ -1579,21 +1590,60 @@ try {
     if (el.closest && el.closest('[data-cotkhp]')) return false;
     if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
     var r = el.getBoundingClientRect();
-    if (r.width < 26 || r.height < 18) return false;
+    if (r.width < 22 || r.height < 16) return false;
     if (r.bottom <= 0 || r.top >= window.innerHeight || r.right <= 0 || r.left >= window.innerWidth) return false;
     try {
       var st = window.getComputedStyle(el);
       if (st.display === 'none' || st.visibility === 'hidden' || st.pointerEvents === 'none') return false;
-      if (parseFloat(st.opacity || '1') < 0.8) return false;
+      if (parseFloat(st.opacity || '1') < 0.45) return false;
     } catch (e) {}
     return true;
   }
 
+  function promoteToClickable(el) {
+    var cur = el;
+    for (var up = 0; cur && cur !== document.body && up < 5; up++, cur = cur.parentElement) {
+      var tag = cur.tagName;
+      if (tag === 'BUTTON' || tag === 'A' || cur.getAttribute('role') === 'button' || hasReactClick(cur)) {
+        return isVisibleClickable(cur) ? cur : el;
+      }
+      try {
+        if (window.getComputedStyle(cur).cursor === 'pointer' && isVisibleClickable(cur)) {
+          var tc = normBtnTxt(cur);
+          if (tc.length <= 28) return cur;
+        }
+      } catch (e) {}
+    }
+    return isVisibleClickable(el) ? el : null;
+  }
+
+  // אוסף את כל הכפתורים האמיתיים (כולל <div> ו-<span> עם onClick של React, לא רק <button>)
   function getCandidateButtons() {
-    var list = document.querySelectorAll('button, [role="button"]');
+    var seen = [];
     var out = [];
-    for (var i = 0; i < list.length; i++) {
-      if (isVisibleClickable(list[i])) out.push(list[i]);
+    function add(el) {
+      if (!el || seen.indexOf(el) !== -1) return;
+      if (!isVisibleClickable(el)) return;
+      seen.push(el);
+      out.push(el);
+    }
+
+    var primary = document.querySelectorAll('button, [role="button"], a');
+    for (var i = 0; i < primary.length; i++) add(primary[i]);
+
+    // השלמה לאלמנטים מעוצבים (div/span) של React עם טקסט קצר של כפתור
+    var extras = document.querySelectorAll('div, span');
+    var maxScan = Math.min(extras.length, 450);
+    for (var j = 0; j < maxScan; j++) {
+      var nd = extras[j];
+      if (!nd || (nd.closest && nd.closest('[data-cotkhp]'))) continue;
+      if (nd.children && nd.children.length > 4) continue;
+      var txt = normBtnTxt(nd);
+      if (!txt || txt.length > 22) continue;
+      if (/^(?:אוטומט|auto|ביטול|cancel|הילחם שוב|afk)$/i.test(txt) ||
+          /(?:^|\s)(?:[x×✕✖⨯*]\s*(?:1|5|60)|(?:1|5|60)\s*[x×✕✖⨯*])(?:\s|$)/i.test(txt)) {
+        add(promoteToClickable(nd));
+      }
     }
     return out;
   }
@@ -1614,7 +1664,8 @@ try {
     } catch (e) {}
   }
 
-  function performTap(el) {
+  // לחיצה אמינה: קודם DOM click + אירועי עכבר/מגע (מדויק ב-100% ב-React), ורק כגיבוי או בניסיון חוזר גם מגע אנדרואיד
+  function performTap(el, useNativeFallback) {
     if (!el || !isVisibleClickable(el)) return false;
     var r = el.getBoundingClientRect();
     var jx = (Math.random() - 0.5) * Math.min(8, r.width * 0.14);
@@ -1623,29 +1674,48 @@ try {
     var cy = Math.max(2, Math.min(window.innerHeight - 2, r.top + r.height / 2 + jy));
     showTapRing(cx, cy);
 
-    // העדפת מגע אנדרואיד אמיתי (isTrusted) כשהאלמנט חשוף בנקודת הלחיצה
-    var usedNative = false;
-    if (window.CotkAccounts && typeof window.CotkAccounts.tap === 'function' && window.innerWidth > 0 && window.innerHeight > 0) {
+    if (useNativeFallback && window.CotkAccounts && typeof window.CotkAccounts.tap === 'function' && window.innerWidth > 0 && window.innerHeight > 0) {
       try {
         var hit = document.elementFromPoint(cx, cy);
         var clear = !hit || hit === el || el.contains(hit) || (hit.contains && hit.contains(el));
         if (clear && !(hit && hit.closest && hit.closest('[data-cotkhp]'))) {
           window.CotkAccounts.tap(cx / window.innerWidth, cy / window.innerHeight);
-          usedNative = true;
+          return true;
         }
       } catch (e) {}
     }
-    if (!usedNative) {
-      try {
+
+    var clicked = false;
+    try {
+      var evOpts = { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy, button: 0 };
+      try { el.dispatchEvent(new PointerEvent('pointerdown', evOpts)); } catch (e1) {}
+      try { el.dispatchEvent(new MouseEvent('mousedown', evOpts)); } catch (e2) {}
+      try { el.dispatchEvent(new PointerEvent('pointerup', evOpts)); } catch (e3) {}
+      try { el.dispatchEvent(new MouseEvent('mouseup', evOpts)); } catch (e4) {}
+      if (typeof el.click === 'function') {
         el.click();
-      } catch (e2) {
-        return false;
+        clicked = true;
+      } else {
+        el.dispatchEvent(new MouseEvent('click', evOpts));
+        clicked = true;
       }
+    } catch (e5) {}
+
+    // גיבוי ישיר ל-onClick של React Fiber אם מסיבה כלשהי DOM click לא הופעל
+    if (!clicked) {
+      try {
+        var fk = getFiberKey(el);
+        var p = fk && el[fk] && (el[fk].memoizedProps || el[fk].pendingProps);
+        if (p && typeof p.onClick === 'function') {
+          p.onClick({ preventDefault: function () {}, stopPropagation: function () {}, target: el, currentTarget: el });
+          clicked = true;
+        }
+      } catch (e6) {}
     }
-    return true;
+    return clicked;
   }
 
-  // איתור מסך ניצחון מלא (מסך 1 / מסך 3): כפתור "אוטומט" + "ניצחון" + "זמן הקרב" + שלל (ניסיון/זהב) + כפתורי פעולה
+  // איתור מסך ניצחון מלא (מסך 1 / מסך 3): כפתור "אוטומט" + "ניצחון" + זמן קרב + שלל + כפתורי פעולה
   function findVictoryScreen() {
     var btns = getCandidateButtons();
     var autoBtn = null;
@@ -1659,20 +1729,20 @@ try {
     if (!autoBtn) return null;
 
     var container = null;
-    for (var up = 0, n = autoBtn.parentElement; n && n !== document.body && up < 10; up++, n = n.parentElement) {
+    for (var up = 0, n = autoBtn.parentElement; n && n !== document.body && up < 14; up++, n = n.parentElement) {
       var tc = (n.textContent || '').replace(/\s+/g, ' ').trim();
-      if (tc.length > 3500) break;
+      if (tc.length > 6000) break;
       if (/ניצחון|victory/i.test(tc)) {
         container = n;
-        if (/זמן הקרב|battle time|נקודות ניסיון|זהב/i.test(tc)) break;
+        if (/זמן הקרב|battle time|ניסיון|זהב/i.test(tc)) break;
       }
     }
     if (!container) return null;
 
     var cText = (container.textContent || '').replace(/\s+/g, ' ').trim();
     var hasVictory = /ניצחון|victory/i.test(cText);
-    var hasTime = /זמן הקרב|battle time|\b\d{2}:\d{2}\b/i.test(cText);
-    var hasRewards = /(?:ניסיון|\bxp\b)/i.test(cText) && /(?:זהב|\bgold\b)/i.test(cText) && /\+\s*[\d,]+/.test(cText);
+    var hasTime = /זמן הקרב|battle time|\b\d{1,2}:\d{2}\b/i.test(cText);
+    var hasRewards = /(?:ניסיון|\bxp\b|זהב|\bgold\b|קופסאות|יהלומ)/i.test(cText) && /\d[\d,]*/.test(cText);
     var hasOtherBtn = /הילחם שוב|AFK|אסוף את השלל|fight again/i.test(cText);
     var ready = hasVictory && hasTime && hasRewards && hasOtherBtn;
 
@@ -1684,20 +1754,19 @@ try {
     };
   }
 
-  // איתור מסך בחירת מספר קרבות אוטומטיים (מסך 2): "ביטול" + "×1" / "×5" / "×60"
+  // איתור מסך בחירת מספר קרבות אוטומטיים (מסך 2): "ביטול" + "×1" / "×5" / "×60" (תומך בכל סימני הכפל)
   function findCountPickerBtn(mult) {
     var btns = getCandidateButtons();
     var hasCancel = false;
     var hasOtherMult = false;
     var targetBtn = null;
-    var targetRe = new RegExp('^(?:[x×*]\\s*' + mult + '|' + mult + '\\s*[x×*])$', 'i');
-    var anyMultRe = /^(?:[x×*]\s*(?:1|5|60)|(?:1|5|60)\s*[x×*])$/i;
+    var targetRe = new RegExp('(?:^|\\s)(?:[x×✕✖⨯*]\\s*' + mult + '|' + mult + '\\s*[x×✕✖⨯*])(?:\\s|$)', 'i');
+    var anyMultRe = /(?:^|\s)(?:[x×✕✖⨯*]\s*(?:1|5|60)|(?:1|5|60)\s*[x×✕✖⨯*])(?:\s|$)/i;
 
     for (var i = 0; i < btns.length; i++) {
       var el = btns[i];
       var r = el.getBoundingClientRect();
-      // כפתורי מסך 2 נמצאים בחצי התחתון של המסך
-      if (r.top < window.innerHeight * 0.45) continue;
+      if (r.top < window.innerHeight * 0.4) continue;
       var t = normBtnTxt(el);
       if (/^(?:ביטול|cancel)$/i.test(t)) hasCancel = true;
       else if (anyMultRe.test(t)) {
@@ -1711,14 +1780,47 @@ try {
   function hasDefeatScreen() {
     var btns = getCandidateButtons();
     for (var i = 0; i < btns.length; i++) {
+      var t = normBtnTxt(btns[i]);
+      if (!/הילחם שוב|חזור|אסוף|נסה שוב|אישור|ok|retry|return/i.test(t)) continue;
       var p = btns[i].parentElement;
-      for (var up = 0, n = p; n && n !== document.body && up < 5; up++, n = n.parentElement) {
+      for (var up = 0, n = p; n && n !== document.body && up < 6; up++, n = n.parentElement) {
         var tc = n.textContent || '';
         if (tc.length > 2500) break;
-        if (/תבוסה|הובסת|defeat/i.test(tc) && !/ניצחון|victory/i.test(tc)) return true;
+        if (/(?:^|\s)(?:תבוסה!?|הובסת!?|defeat!?)(?:\s|$)/i.test(tc) && !/ניצחון|victory/i.test(tc)) return true;
       }
     }
     return false;
+  }
+
+  function dumpAutoDebug() {
+    var btns = getCandidateButtons();
+    var list = [];
+    for (var i = 0; i < Math.min(btns.length, 30); i++) {
+      var r = btns[i].getBoundingClientRect();
+      list.push({
+        tag: btns[i].tagName,
+        raw: (btns[i].textContent || '').trim().slice(0, 40),
+        norm: normBtnTxt(btns[i]),
+        top: Math.round(r.top),
+        w: Math.round(r.width),
+        h: Math.round(r.height),
+        rc: hasReactClick(btns[i])
+      });
+    }
+    var vic = findVictoryScreen();
+    var cnt = findCountPickerBtn(autoCfg.mult);
+    return JSON.stringify({
+      version: VERSION,
+      autoRun: autoRun,
+      autoState: autoState,
+      autoStatus: autoStatus,
+      mult: autoCfg.mult,
+      victoryFound: !!vic,
+      victoryReady: !!(vic && vic.ready),
+      countBtnFound: !!cnt,
+      defeatFound: hasDefeatScreen(),
+      buttons: list
+    }, null, 1);
   }
 
   function updateAutoUi() {
@@ -1745,9 +1847,18 @@ try {
 
   function renderAuto() {
     var limStr = autoCfg.limit > 0 ? ' מתוך ' + autoCfg.limit : '';
+    var liveVic = findVictoryScreen();
+    var liveCnt = findCountPickerBtn(autoCfg.mult);
+    var liveSee = liveCnt
+      ? ('מסך 2: כפתור \u00D7' + autoCfg.mult + ' זוהה \u2705')
+      : (liveVic
+        ? (liveVic.ready ? 'מסך ניצחון מלא + אוטומט זוהו \u2705' : 'מסך ניצחון נטען...')
+        : 'לא זוהה כרגע מסך ניצחון או \u00D7' + autoCfg.mult);
+
     var h = '<div class="cx-h"><b>\u25B6\uFE0F מסלול לחיצות קבוע (v' + VERSION + ')</b><span class="cx-x" data-a="autoclose">\u2715</span></div>';
     h += '<div class="cx-st"><b>מסלול:</b> מסך ניצחון (המתנה להופעה מלאה) \u2190 <b>אוטומט</b> \u2190 <b>\u00D7' + autoCfg.mult + '</b> \u2190 המתנה לקרב הבא<br>' +
-      '<b>מצב:</b> ' + esc(autoStatus) + ' · <b>סיבובים שבוצעו:</b> ' + autoCycles + limStr + '</div>';
+      '<b>מצב:</b> ' + esc(autoStatus) + ' · <b>סיבובים:</b> ' + autoCycles + limStr + '<br>' +
+      '<b>מזהה כרגע על המסך:</b> ' + esc(liveSee) + '</div>';
 
     h += '<div class="cx-row"><span class="cx-lbl">כפתור במסך 2:</span>';
     [1, 5, 60].forEach(function (m) {
@@ -1778,7 +1889,7 @@ try {
     } else {
       h += '<span class="cx-go" data-a="astart">\u25B6 הפעל מסלול עכשיו</span>';
     }
-    h += '</div>';
+    h += '<span class="cx-opt" data-a="adbg">העתק אבחון</span></div>';
     h += '<div class="cx-note">במסך הניצחון הסקריפט מוודא שהניצחון, זמן הקרב, השלל וכל הכפתורים הופיעו והתייצבו, ממתין את זמן ההשהיה שבחרת ורק אז לוחץ. עצירה מהירה בכל רגע בלחיצה על \u23F9 בסרגל העליון או בבאנר.</div>';
     autoEl.innerHTML = h;
   }
@@ -1809,11 +1920,12 @@ try {
     vicStableSince = 0;
     lastClickedVicSig = '';
     sawVictoryGone = true;
+    autoTapAttempts = 0;
     autoPhaseAt = Date.now();
     if (autoCfg.keepAwake) setScreenAwake(true);
     updateAutoUi();
     toast('מסלול הלחיצות הופעל (אוטומט ← ×' + autoCfg.mult + ')', 2400);
-    scheduleAuto(250);
+    scheduleAuto(220);
   }
 
   function stopAuto(reason) {
@@ -1833,7 +1945,6 @@ try {
     if (!autoRun || destroyed) return;
     if (document.hidden) { scheduleAuto(1000); return; }
 
-    // אם פתוח חלון עריכת שם או שאלה שלנו – ממתינים בלי ללחוץ
     if (editCfg || tblOpen || accOpen) {
       autoStatus = 'מושהה (תפריט פתוח)';
       updateAutoUi();
@@ -1841,7 +1952,6 @@ try {
       return;
     }
 
-    // עצירת בטיחות במקרה של תבוסה
     if (hasDefeatScreen()) {
       stopAuto('זוהתה תבוסה');
       return;
@@ -1851,43 +1961,48 @@ try {
     var countBtn = findCountPickerBtn(autoCfg.mult);
     var vic = countBtn ? null : findVictoryScreen();
 
-    // ── שלב 2: אם כפתור ×1 (מסך 2) מופיע על המסך – ממתינים רגע ולוחצים עליו ──
+    // ── שלב 2: כפתור ×1 / ×5 / ×60 מופיע על המסך ──
     if (countBtn) {
       sawVictoryGone = true;
       if (autoState !== 'after_count') {
         if (autoState !== 'ready_count') {
           autoState = 'ready_count';
           autoPhaseAt = now;
+          autoTapAttempts = 0;
           autoStatus = 'מסך 2: מזהה ×' + autoCfg.mult + '...';
           updateAutoUi();
-          scheduleAuto(420 + Math.round(Math.random() * 180));
+          scheduleAuto(400 + Math.round(Math.random() * 160));
           return;
         }
-        if (now - autoPhaseAt >= 380) {
-          if (performTap(countBtn)) {
+        if (now - autoPhaseAt >= 360) {
+          var useNative2 = autoTapAttempts > 0;
+          if (performTap(countBtn, useNative2)) {
             autoCycles++;
             autoState = 'after_count';
             autoPhaseAt = now;
+            autoTapAttempts++;
             autoStatus = 'נלחץ ×' + autoCfg.mult + ' – מתחיל קרב #' + autoCycles;
             updateAutoUi();
-            scheduleAuto(900);
+            scheduleAuto(850);
             return;
           }
         }
         scheduleAuto(300);
         return;
       } else {
-        // אם ×1 עדיין מופיע יותר מ-4 שניות אחרי הלחיצה – מנסים שוב
-        if (now - autoPhaseAt > 4000) {
-          autoState = 'scan';
+        if (now - autoPhaseAt > 3000) {
+          autoState = 'ready_count';
+          autoPhaseAt = now - 400;
+          autoCycles = Math.max(0, autoCycles - 1);
         }
-        scheduleAuto(500);
+        scheduleAuto(450);
         return;
       }
     }
 
-    // אם היינו אחרי לחיצת ×1 וכפתור ×1 נעלם – הקרב יצא לדרך!
+    // כפתור ×1 נעלם אחרי לחיצה – הקרב יצא לדרך
     if (autoState === 'after_count') {
+      autoTapAttempts = 0;
       if (autoCfg.limit > 0 && autoCycles >= autoCfg.limit) {
         autoState = 'in_battle_last';
         autoStatus = 'קרב אחרון (' + autoCycles + '/' + autoCfg.limit + ')...';
@@ -1898,15 +2013,16 @@ try {
       vicStableText = '';
       vicStableSince = 0;
       updateAutoUi();
-      scheduleAuto(750);
+      scheduleAuto(700);
       return;
     }
 
-    // אם כרגע אין מסך ניצחון על המסך – סימן שהמסך הקודם נסגר ואנחנו בקרב
+    // אין מסך ניצחון על המסך
     if (!vic) {
       sawVictoryGone = true;
       vicStableText = '';
       vicStableSince = 0;
+      autoTapAttempts = 0;
       if (autoState === 'after_auto' && now - autoPhaseAt < 5000) {
         autoStatus = 'ממתין לכפתור ×' + autoCfg.mult + '...';
       } else if (autoState === 'in_battle_last') {
@@ -1916,7 +2032,7 @@ try {
         autoStatus = 'בקרב – ממתין למסך ניצחון...';
       }
       updateAutoUi();
-      scheduleAuto(650);
+      scheduleAuto(600);
       return;
     }
 
@@ -1930,43 +2046,40 @@ try {
       return;
     }
 
-    // מניעת לחיצה כפולה על אותו מסך ניצחון לפני שנסגר
     if (autoState === 'after_auto') {
-      if (now - autoPhaseAt < 3500) {
+      if (now - autoPhaseAt < 2800) {
         autoStatus = 'ממתין למעבר למסך 2...';
         updateAutoUi();
-        scheduleAuto(450);
+        scheduleAuto(400);
         return;
       }
-      // אם עברו מעל 3.5 שניות ומסך הניצחון עדיין פתוח, נאפשר ניסיון חוזר
+      // אם מסך הניצחון לא נסגר אחרי 2.8 שנ׳ – ננסה ללחוץ שוב (עם גיבוי מגע טבעי)
       autoState = 'scan';
       sawVictoryGone = true;
     }
 
     if (!sawVictoryGone && vic.sig === lastClickedVicSig) {
-      scheduleAuto(600);
+      scheduleAuto(550);
       return;
     }
 
-    // מוודאים שכל האלמנטים במסך 3 הופיעו (ניצחון + זמן קרב + ניסיון + זהב + כפתורים)
     if (!vic.ready) {
       vicStableText = '';
       vicStableSince = 0;
       autoState = 'wait_victory';
       autoStatus = 'מסך ניצחון: ממתין שהכל יופיע...';
       updateAutoUi();
-      scheduleAuto(400);
+      scheduleAuto(380);
       return;
     }
 
-    // מוודאים שהמספרים והטקסט במסך 3 התייצבו ולא משתנים יותר + ממתינים את זמן ההשהיה
     if (vic.sig !== vicStableText) {
       vicStableText = vic.sig;
       vicStableSince = now;
       autoState = 'wait_victory';
       autoStatus = 'מסך ניצחון נטען – ממתין ' + (autoCfg.waitMs / 1000).toFixed(1) + ' שנ׳...';
       updateAutoUi();
-      scheduleAuto(400);
+      scheduleAuto(380);
       return;
     }
 
@@ -1976,21 +2089,22 @@ try {
       var remSec = ((waitNeed - waited) / 1000).toFixed(1);
       autoStatus = 'הכל הופיע – לוחץ אוטומט בעוד ' + remSec + ' שנ׳';
       updateAutoUi();
-      scheduleAuto(Math.min(400, Math.max(120, waitNeed - waited)));
+      scheduleAuto(Math.min(380, Math.max(120, waitNeed - waited)));
       return;
     }
 
-    // לוחץ על "אוטומט"
-    if (performTap(vic.btn)) {
+    var useNative1 = autoTapAttempts > 0;
+    if (performTap(vic.btn, useNative1)) {
       lastClickedVicSig = vic.sig;
       sawVictoryGone = false;
       autoState = 'after_auto';
       autoPhaseAt = now;
+      autoTapAttempts++;
       vicStableText = '';
       vicStableSince = 0;
       autoStatus = 'נלחץ אוטומט – ממתין ל-×' + autoCfg.mult + '...';
       updateAutoUi();
-      scheduleAuto(550);
+      scheduleAuto(500);
     } else {
       scheduleAuto(500);
     }
@@ -2016,6 +2130,7 @@ try {
       if (autoRun) setScreenAwake(autoCfg.keepAwake);
       renderAuto();
     }
+    else if (a === 'adbg') copyText(dumpAutoDebug());
     else if (a === 'astart') startAuto();
     else if (a === 'astop') stopAuto('נעצר על ידך');
   });
@@ -2500,7 +2615,7 @@ try {
     var b = document.createElement('div');
     b.setAttribute('data-cotkhp', '1');
     b.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:2147483647;background:#7f1d1d;color:#fff;font:12px/1.4 sans-serif;padding:6px 10px;direction:ltr;word-break:break-all';
-    b.textContent = 'COTK HP v3.6 load error: ' + (err && err.message ? err.message : err);
+    b.textContent = 'COTK HP v3.7 load error: ' + (err && err.message ? err.message : err);
     (document.body || document.documentElement).appendChild(b);
   } catch (e2) {}
 }
