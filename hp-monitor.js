@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         COTK HP Monitor (Mobile)
 // @namespace    playcotk-hp-monitor
-// @version      3.9
-// @description  מוניטור חיים צף + יומן סבבים מפורט (זמן, זהב, ניסיון, ציוד מיוחד) + מסלול לחיצות אוטומטי + סינון דרגות + משתמשים + AFK
+// @version      4.0
+// @description  מוניטור חיים צף + מצב מסך שחור חסכוני (הארה מיידית במגע) + יומן סבבים + מסלול לחיצות אוטומטי + משתמשים + AFK
 // @match        https://www.playcotk.com/*
 // @match        https://playcotk.com/*
 // @run-at       document-idle
@@ -597,9 +597,9 @@ try {
   }
 
   // ════════════════════════════════════════════════════════════
-  //  v3.9: תיעוד מלא של כל הסבבים (זמן, זהב, ניסיון, שלל וציוד מיוחד) + לשונית יומן סבבים וסיכום
+  //  v4.0: מצב מסך שחור חסכוני עם החשכת בהירות אוטומטית/ידנית והארה מיידית בכל נגיעה במסך
   // ════════════════════════════════════════════════════════════
-  var VERSION = '3.9';
+  var VERSION = '4.0';
   var LS = 'cotkhp_';
   function lsGet(k, d) {
     try { var v = localStorage.getItem(LS + k); return v === null ? d : JSON.parse(v); } catch (e) { return d; }
@@ -692,6 +692,15 @@ try {
     'background:rgba(10,8,5,.92);border:1px solid #facc15;border-radius:14px;padding:4px 10px;',
     'font:11px system-ui,sans-serif;color:#fde68a;direction:rtl;display:none;align-items:center;gap:8px;box-shadow:0 2px 10px rgba(0,0,0,.6)}',
     '#cotkhp-autobadge .cx-bs{padding:2px 8px;border-radius:10px;background:rgba(239,68,68,.35);border:1px solid #f87171;color:#fff;font-size:10px;cursor:pointer}',
+    '#cotkhp-autobadge .cx-bd{padding:2px 7px;border-radius:10px;background:rgba(99,102,241,.32);border:1px solid #818cf8;color:#e0e7ff;font-size:11px;cursor:pointer}',
+    '#cotkhp-blackout{position:fixed;left:0;top:0;right:0;bottom:0;z-index:100010;background:#000;',
+    'display:none;align-items:center;justify-content:center;flex-direction:column;',
+    'color:#555;font:13px/1.6 system-ui,sans-serif;direction:rtl;text-align:center;',
+    'user-select:none;-webkit-user-select:none;touch-action:none}',
+    '#cotkhp-blackout .cx-bo-box{padding:16px 20px;max-width:86%;pointer-events:none;transition:transform .8s ease}',
+    '#cotkhp-blackout .cx-bo-t{font-size:15px;color:#666;margin-bottom:4px}',
+    '#cotkhp-blackout .cx-bo-s{font-size:12px;color:#4a4a4a}',
+    '#cotkhp-blackout .cx-bo-h{font-size:11px;color:#3d3d3d;margin-top:10px}',
     '.cx-tapring{position:fixed;width:28px;height:28px;margin:-14px 0 0 -14px;border-radius:50%;border:2px solid #facc15;',
     'background:rgba(250,204,21,.22);z-index:100005;pointer-events:none;transition:transform .35s ease,opacity .35s ease}',
     '#cotkhp-acc{position:fixed;left:8px;right:8px;bottom:14%;max-height:70vh;overflow:auto;z-index:100002;',
@@ -897,9 +906,12 @@ try {
   }
   window.addEventListener('resize', onResize);
 
-  // ── מתן עדיפות מוחלטת ללחיצות המשתמש ──
-  var lastTouch = 0;
-  function onTouch() { lastTouch = Date.now(); }
+  // ── מתן עדיפות מוחלטת ללחיצות המשתמש (מתעלם מלחיצות סינתטיות של המסלול האוטומטי) ──
+  var lastTouch = Date.now();
+  function onTouch(e) {
+    if (e && e.isTrusted === false) return;
+    lastTouch = Date.now();
+  }
   document.addEventListener('pointerdown', onTouch, { passive: true, capture: true });
 
   // ── עזרי תצוגה ──
@@ -1552,7 +1564,7 @@ try {
   var autoBadge = document.createElement('div');
   autoBadge.id = 'cotkhp-autobadge';
   autoBadge.setAttribute('data-cotkhp', '1');
-  autoBadge.innerHTML = '<span id="cotkhp-ab-txt"></span><span class="cx-bs" data-a="abstop">עצור</span>';
+  autoBadge.innerHTML = '<span id="cotkhp-ab-txt"></span><span class="cx-bd" data-a="abdim" title="החשך מסך">\uD83C\uDF19</span><span class="cx-bs" data-a="abstop">עצור</span>';
   document.body.appendChild(autoBadge);
   var autoBadgeTxt = autoBadge.querySelector('#cotkhp-ab-txt');
 
@@ -1563,13 +1575,78 @@ try {
   var autoTm = 0;
   var autoTab = lsGet('autotab', 'ctrl'); // ctrl | log
   var autoLogFilter = lsGet('autologf', 'all'); // all | session | gear
-  var autoCfg = lsGet('autocfg', { mult: 1, waitMs: 1500, limit: 0, keepAwake: true, logManual: false });
-  if (!autoCfg || typeof autoCfg !== 'object') autoCfg = { mult: 1, waitMs: 1500, limit: 0, keepAwake: true, logManual: false };
+  var autoCfg = lsGet('autocfg', { mult: 1, waitMs: 1500, limit: 0, keepAwake: true, logManual: false, dimSec: 30 });
+  if (!autoCfg || typeof autoCfg !== 'object') autoCfg = { mult: 1, waitMs: 1500, limit: 0, keepAwake: true, logManual: false, dimSec: 30 };
   if ([1, 5, 60].indexOf(autoCfg.mult) === -1) autoCfg.mult = 1;
   if (typeof autoCfg.waitMs !== 'number' || autoCfg.waitMs < 500) autoCfg.waitMs = 1500;
   if (typeof autoCfg.limit !== 'number' || autoCfg.limit < 0) autoCfg.limit = 0;
   if (typeof autoCfg.keepAwake !== 'boolean') autoCfg.keepAwake = true;
   if (typeof autoCfg.logManual !== 'boolean') autoCfg.logManual = false;
+  if ([0, 15, 30, 60].indexOf(autoCfg.dimSec) === -1) autoCfg.dimSec = 30;
+
+  // ── מסך שחור חסכוני עם החשכת בהירות והארה מיידית במגע ──
+  var blackoutEl = document.createElement('div');
+  blackoutEl.id = 'cotkhp-blackout';
+  blackoutEl.setAttribute('data-cotkhp', '1');
+  blackoutEl.innerHTML = '<div class="cx-bo-box"><div class="cx-bo-t">\uD83C\uDF19 מצב חיסכון בסוללה</div><div class="cx-bo-s" id="cotkhp-bo-s"></div><div class="cx-bo-h">גע במסך להארה מיידית</div></div>';
+  document.body.appendChild(blackoutEl);
+  var blackoutBox = blackoutEl.querySelector('.cx-bo-box');
+  var blackoutSub = blackoutEl.querySelector('#cotkhp-bo-s');
+  var blackoutOn = false;
+  var blackoutShiftAt = 0;
+
+  function setScreenDimNative(dim) {
+    try {
+      if (window.CotkAccounts && typeof window.CotkAccounts.setScreenDim === 'function') {
+        window.CotkAccounts.setScreenDim(!!dim);
+      }
+    } catch (e) {}
+  }
+
+  function updateBlackoutText() {
+    if (!blackoutOn) return;
+    var limStr = autoCfg.limit > 0 ? '/' + autoCfg.limit : '';
+    blackoutSub.textContent = autoRun
+      ? (autoStatus + ' · סבבים: ' + autoCycles + limStr)
+      : 'המשחק פעיל ברקע';
+    var now = Date.now();
+    if (now - blackoutShiftAt > 45000) {
+      blackoutShiftAt = now;
+      var ox = Math.round((Math.random() - 0.5) * 44);
+      var oy = Math.round((Math.random() - 0.5) * 90);
+      blackoutBox.style.transform = 'translate(' + ox + 'px,' + oy + 'px)';
+    }
+  }
+
+  function setBlackout(on) {
+    on = !!on;
+    if (on === blackoutOn) {
+      if (on) updateBlackoutText();
+      return;
+    }
+    blackoutOn = on;
+    if (on) {
+      if (autoOpen) { autoOpen = false; autoEl.style.display = 'none'; }
+      if (tblOpen) { tblOpen = false; tb.style.display = 'none'; }
+      if (accOpen) { accOpen = false; accEl.style.display = 'none'; }
+      blackoutShiftAt = 0;
+      blackoutEl.style.display = 'flex';
+      updateBlackoutText();
+      setScreenDimNative(true);
+    } else {
+      blackoutEl.style.display = 'none';
+      setScreenDimNative(false);
+    }
+    saveAutoPersist(true);
+  }
+
+  blackoutEl.addEventListener('pointerdown', function (e) {
+    if (e && e.isTrusted === false) return;
+    e.preventDefault();
+    e.stopPropagation();
+    lastTouch = Date.now();
+    setBlackout(false);
+  });
 
   var autoState = 'idle';
   var autoStatus = 'כבוי';
@@ -1612,6 +1689,7 @@ try {
       lastVic: lastClickedVicSig,
       lastLogSig: lastLoggedVicSig,
       sawGone: !!sawVictoryGone,
+      blackout: !!blackoutOn,
       phaseAt: autoPhaseAt,
       hb: now
     });
@@ -2198,6 +2276,7 @@ try {
     } else {
       autoBadge.style.display = 'none';
     }
+    if (blackoutOn) updateBlackoutText();
     if (autoOpen) renderAuto();
   }
 
@@ -2319,6 +2398,12 @@ try {
     h += '<div class="cx-row"><span class="cx-lbl">תיעוד ידני:</span>' +
       '<span class="cx-opt' + (autoCfg.logManual ? ' on' : '') + '" data-a="aman">תעד גם ניצחונות ידניים: ' + (autoCfg.logManual ? 'פעיל' : 'כבוי') + '</span></div>';
 
+    h += '<div class="cx-row"><span class="cx-lbl">החשכה אוטומטית:</span>';
+    [[0, 'ידני בלבד'], [15, '15 שנ׳'], [30, '30 שנ׳'], [60, '60 שנ׳']].forEach(function (d) {
+      h += '<span class="cx-opt' + (autoCfg.dimSec === d[0] ? ' on' : '') + '" data-a="adim" data-v="' + d[0] + '">' + d[1] + '</span>';
+    });
+    h += '</div>';
+
     if (hasAccBridge) {
       h += '<div class="cx-row"><span class="cx-lbl">מסך בזמן ריצה:</span>' +
         '<span class="cx-opt' + (autoCfg.keepAwake ? ' on' : '') + '" data-a="aawake">השאר מסך דולק: ' + (autoCfg.keepAwake ? 'פעיל' : 'כבוי') + '</span></div>';
@@ -2330,6 +2415,7 @@ try {
     } else {
       h += '<span class="cx-go" data-a="astart">\u25B6 הפעל מסלול עכשיו</span>';
     }
+    h += '<span class="cx-opt" data-a="adimnow">\uD83C\uDF19 החשך מסך</span>';
     h += '<span class="cx-opt" data-a="adbg">העתק אבחון</span></div>';
     h += '<div class="cx-note">כל סבב שמסתיים נרשם אוטומטית בלשונית "יומן סבבים" עם זמן הקרב, זהב, ניסיון, יהלומים, קופסאות וציוד מיוחד.</div>';
     autoEl.innerHTML = h;
@@ -2368,6 +2454,7 @@ try {
     sawVictoryGone = true;
     autoTapAttempts = 0;
     autoPhaseAt = Date.now();
+    lastTouch = autoPhaseAt;
     saveAutoPersist(true);
     if (autoCfg.keepAwake) setScreenAwake(true);
     updateAutoUi();
@@ -2383,6 +2470,7 @@ try {
     autoState = 'idle';
     autoStatus = reason ? ('נעצר (' + reason + ')') : 'כבוי';
     awaitingRoundResult = false;
+    setBlackout(false);
     saveAutoPersist(true);
     setScreenAwake(false);
     updateAutoUi();
@@ -2411,6 +2499,7 @@ try {
     autoStatus = 'ממשיך אחרי טעינת קרב...';
     saveAutoPersist(true);
     if (autoCfg.keepAwake) setScreenAwake(true);
+    if (saved.blackout) setBlackout(true);
     updateAutoUi();
     scheduleAuto(350);
   }
@@ -2427,6 +2516,10 @@ try {
       updateAutoUi();
       scheduleAuto(700);
       return;
+    }
+
+    if (!blackoutOn && !autoOpen && autoCfg.dimSec > 0 && (Date.now() - lastTouch) >= autoCfg.dimSec * 1000) {
+      setBlackout(true);
     }
 
     if (hasDefeatScreen()) {
@@ -2650,8 +2743,10 @@ try {
   }
 
   autoBadge.addEventListener('click', function (e) {
-    var el = e.target && e.target.closest ? e.target.closest('[data-a=abstop]') : null;
-    if (el) stopAuto('נעצר על ידך');
+    var el = e.target && e.target.closest ? e.target.closest('[data-a]') : null;
+    var a = el ? el.getAttribute('data-a') : '';
+    if (a === 'abstop') stopAuto('נעצר על ידך');
+    else if (a === 'abdim') setBlackout(true);
     else toggleAuto();
   });
 
@@ -2700,6 +2795,8 @@ try {
         toast('לחץ שוב תוך 3 שניות כדי למחוק את כל יומן הסבבים', 3000);
       }
     }
+    else if (a === 'adim') { autoCfg.dimSec = +v || 0; lsSet('autocfg', autoCfg); renderAuto(); }
+    else if (a === 'adimnow') { lastTouch = Date.now(); setBlackout(true); }
     else if (a === 'adbg') copyText(dumpAutoDebug());
     else if (a === 'astart') startAuto();
     else if (a === 'astop') stopAuto('נעצר על ידך');
@@ -3142,6 +3239,7 @@ try {
   }
   function onVis() {
     if (!document.hidden) {
+      if (blackoutOn && !autoRun) setBlackout(false);
       scheduleUpd(250);
       scheduleAfk(600, true);
     }
@@ -3172,12 +3270,13 @@ try {
       clearTimeout(tmAfk);
       clearTimeout(ttT);
       clearTimeout(autoTm);
+      setScreenDimNative(false);
       setScreenAwake(false);
       window.removeEventListener('resize', onResize);
       window.removeEventListener('focus', onFocus);
       document.removeEventListener('pointerdown', onTouch, true);
       document.removeEventListener('visibilitychange', onVis);
-      [o, dock, accEl, autoEl, autoBadge, tb, tt, ask, edit, styleEl].forEach(function (n) { if (n && n.remove) n.remove(); });
+      [o, dock, accEl, autoEl, autoBadge, blackoutEl, tb, tt, ask, edit, styleEl].forEach(function (n) { if (n && n.remove) n.remove(); });
       delete window.__mobHpOverlay;
     }
   };
@@ -3187,7 +3286,7 @@ try {
     var b = document.createElement('div');
     b.setAttribute('data-cotkhp', '1');
     b.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:2147483647;background:#7f1d1d;color:#fff;font:12px/1.4 sans-serif;padding:6px 10px;direction:ltr;word-break:break-all';
-    b.textContent = 'COTK HP v3.9 load error: ' + (err && err.message ? err.message : err);
+    b.textContent = 'COTK HP v4.0 load error: ' + (err && err.message ? err.message : err);
     (document.body || document.documentElement).appendChild(b);
   } catch (e2) {}
 }
