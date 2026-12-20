@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         COTK HP Monitor (Mobile)
 // @namespace    playcotk-hp-monitor
-// @version      4.0
-// @description  מוניטור חיים צף + מצב מסך שחור חסכוני (הארה מיידית במגע) + יומן סבבים + מסלול לחיצות אוטומטי + משתמשים + AFK
+// @version      4.1
+// @description  מוניטור חיים צף + מזעור וביטול מזעור סרגל האייקונים + מסך שחור חסכוני + יומן סבבים + מסלול אוטומטי + משתמשים + AFK
 // @match        https://www.playcotk.com/*
 // @match        https://playcotk.com/*
 // @run-at       document-idle
@@ -597,9 +597,9 @@ try {
   }
 
   // ════════════════════════════════════════════════════════════
-  //  v4.0: מצב מסך שחור חסכוני עם החשכת בהירות אוטומטית/ידנית והארה מיידית בכל נגיעה במסך
+  //  v4.1: אפשרות מזעור וביטול מזעור של סרגל האייקונים הצף לכפתור קומפקטי אחד (עם זיכרון מצב והצמדה לקצה)
   // ════════════════════════════════════════════════════════════
-  var VERSION = '4.0';
+  var VERSION = '4.1';
   var LS = 'cotkhp_';
   function lsGet(k, d) {
     try { var v = localStorage.getItem(LS + k); return v === null ? d : JSON.parse(v); } catch (e) { return d; }
@@ -651,16 +651,21 @@ try {
     '.cx-db-hell{background:rgba(239,68,68,.24);color:#fca5a5;border:1px solid rgba(239,68,68,.55)}',
     '.cx-db-night{background:rgba(168,85,247,.24);color:#d8b4fe;border:1px solid rgba(168,85,247,.55)}',
     '.cx-db-norm{background:rgba(255,255,255,.09);color:#bbb;border:1px solid rgba(255,255,255,.22)}',
-    '#cotkhp-dock{position:fixed;top:8px;left:8px;z-index:100000;display:flex;gap:6px;padding:3px;',
+    '#cotkhp-dock{position:fixed;top:8px;left:8px;z-index:100000;display:flex;align-items:center;gap:5px;padding:3px;',
     'border-radius:24px;background:rgba(0,0,0,.35);touch-action:none;user-select:none;-webkit-user-select:none;cursor:grab;contain:layout style paint}',
-    '#cotkhp-dock .cx-b{width:36px;height:36px;border-radius:50%;background:rgba(10,8,5,.92);',
-    'border:2px solid #4ade80;display:flex;align-items:center;justify-content:center;font-size:17px;line-height:1}',
+    '#cotkhp-dock.min{background:transparent;padding:0;gap:0}',
+    '#cotkhp-dock .cx-b{width:34px;height:34px;border-radius:50%;background:rgba(10,8,5,.92);',
+    'border:2px solid #4ade80;display:flex;align-items:center;justify-content:center;font-size:16px;line-height:1}',
     '#cotkhp-dock .cx-b.off{border-color:rgba(212,175,55,.35);opacity:.45}',
     '#cotkhp-dock .cx-b[data-a=tbl]{border-color:rgba(212,175,55,.6)}',
     '#cotkhp-dock .cx-b[data-a=acc]{border-color:rgba(192,132,252,.8)}',
     '#cotkhp-dock .cx-b[data-a=auto]{border-color:rgba(250,204,21,.75)}',
     '#cotkhp-dock .cx-b[data-a=auto].run{border-color:#ef4444;background:rgba(127,29,29,.92);box-shadow:0 0 10px rgba(239,68,68,.7)}',
     '#cotkhp-dock .cx-b[data-a=ref]{border-color:rgba(96,165,250,.75)}',
+    '#cotkhp-dock .cx-b[data-a=dmin]{width:28px;height:28px;font-size:15px;font-weight:bold;color:#e8dcc8;border:1.5px solid rgba(212,175,55,.55);background:rgba(10,8,5,.82)}',
+    '#cotkhp-dock.min .cx-b:not([data-a=dmin]){display:none}',
+    '#cotkhp-dock.min .cx-b[data-a=dmin]{width:32px;height:32px;font-size:15px;opacity:.75;border-color:rgba(212,175,55,.7);box-shadow:0 2px 8px rgba(0,0,0,.45)}',
+    '#cotkhp-dock.min.autorun .cx-b[data-a=dmin]{border-color:#ef4444;background:rgba(127,29,29,.9);color:#fff;opacity:.95;box-shadow:0 0 8px rgba(239,68,68,.7)}',
     '#cotkhp-auto{position:fixed;left:8px;right:8px;bottom:10px;max-height:70vh;overflow:auto;z-index:100002;',
     'background:rgba(10,8,5,.97);border:1px solid rgba(250,204,21,.65);border-radius:10px;padding:10px;',
     'font:12px system-ui,sans-serif;color:#e8dcc8;direction:rtl;text-align:right;contain:layout style;display:none}',
@@ -849,24 +854,46 @@ try {
     }
   });
 
-  // ── הכפתורים הצפים (מוניטור, טבלה, משתמשים באפליקציה, רענון דף) ──
+  // ── הכפתורים הצפים (כולל כפתור מזעור/פתיחה מהירה לכפתור קומפקטי אחד) ──
   var hasAccBridge = !!(window.CotkAccounts && typeof window.CotkAccounts.getState === 'function');
+  var dockMin = !!lsGet('dockmin', false);
   var dock = document.createElement('div');
   dock.id = 'cotkhp-dock';
   dock.setAttribute('data-cotkhp', '1');
   dock.innerHTML =
+    '<div class="cx-b" data-a="dmin" title="מזער/פתח אייקונים">\u2013</div>' +
     '<div class="cx-b" data-a="mon" title="הפעל/כבה מוניטור">\u2764\uFE0F</div>' +
     '<div class="cx-b" data-a="tbl" title="טבלת AFK">\uD83D\uDCCA</div>' +
     (hasAccBridge ? '<div class="cx-b" data-a="acc" title="החלפת משתמשים">\uD83D\uDC65</div>' : '') +
     '<div class="cx-b" data-a="auto" title="מסלול לחיצות אוטומטי">\u25B6\uFE0F</div>' +
     '<div class="cx-b" data-a="ref" title="רענון דף">\uD83D\uDD04</div>';
   document.body.appendChild(dock);
+  var dockMinBtn = dock.querySelector('[data-a=dmin]');
   var dockMon = dock.querySelector('[data-a=mon]');
   var dockAuto = dock.querySelector('[data-a=auto]');
   function applyEnabled() {
     if (enabled) dockMon.classList.remove('off'); else dockMon.classList.add('off');
   }
+  function applyDockMin(keepEdge) {
+    var prevR = keepEdge ? dock.getBoundingClientRect() : null;
+    if (dockMin) {
+      dock.classList.add('min');
+      dockMinBtn.textContent = '\u2630';
+      dockMinBtn.title = 'פתח סרגל אייקונים';
+    } else {
+      dock.classList.remove('min');
+      dockMinBtn.textContent = '\u2013';
+      dockMinBtn.title = 'מזער סרגל אייקונים';
+    }
+    if (prevR) {
+      var onRight = (prevR.left + prevR.width / 2) > (window.innerWidth / 2);
+      var newX = onRight ? (prevR.right - (dock.offsetWidth || 36)) : prevR.left;
+      setPos(dock, newX, prevR.top);
+      savePos(dock, 'dock');
+    }
+  }
   applyEnabled();
+  applyDockMin(false);
   var pd = lsGet('pos_dock', null);
   if (pd && typeof pd.x === 'number') setPos(dock, pd.x, pd.y);
   else setPos(dock, window.innerWidth - dock.offsetWidth - 8, 8);
@@ -876,7 +903,11 @@ try {
   function hideMon() { if (shown) { shown = false; o.style.display = 'none'; } }
 
   function act(a) {
-    if (a === 'mon') {
+    if (a === 'dmin') {
+      dockMin = !dockMin;
+      lsSet('dockmin', dockMin);
+      applyDockMin(true);
+    } else if (a === 'mon') {
       enabled = !enabled;
       lsSet('enabled', enabled);
       applyEnabled();
@@ -2258,6 +2289,9 @@ try {
   }
 
   function updateAutoUi() {
+    if (dock) {
+      if (autoRun) dock.classList.add('autorun'); else dock.classList.remove('autorun');
+    }
     if (dockAuto) {
       if (autoRun) {
         dockAuto.classList.add('run');
@@ -3286,7 +3320,7 @@ try {
     var b = document.createElement('div');
     b.setAttribute('data-cotkhp', '1');
     b.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:2147483647;background:#7f1d1d;color:#fff;font:12px/1.4 sans-serif;padding:6px 10px;direction:ltr;word-break:break-all';
-    b.textContent = 'COTK HP v4.0 load error: ' + (err && err.message ? err.message : err);
+    b.textContent = 'COTK HP v4.1 load error: ' + (err && err.message ? err.message : err);
     (document.body || document.documentElement).appendChild(b);
   } catch (e2) {}
 }
