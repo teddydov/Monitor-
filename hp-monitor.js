@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         COTK HP Monitor (Mobile)
 // @namespace    playcotk-hp-monitor
-// @version      4.3
-// @description  מוניטור חיים צף + סבב תיקוני יציבות מלא (החשכה חיצונית, סנכרון התעוררות, סינון ציוד מיוחד, מיקום סרגל מצב ומזעור) + משתמשים + AFK
+// @version      4.5
+// @description  מוניטור חיים צף + תיעוד תקשורת רשת לקריאה בלבד (fetch/XHR/WebSocket) + יומן סבבים + החשכה + מזעור אייקונים + משתמשים + AFK
 // @match        https://www.playcotk.com/*
 // @match        https://playcotk.com/*
 // @run-at       document-idle
@@ -158,8 +158,10 @@ try {
     if (!s) return '';
     var t = String(s)
       .replace(/[\u200e\u200f\u00a0]/g, ' ')
+      .replace(/[·•\-–—]*\s*(?:נותרו|remaining)\s*:?\s*\d*/gi, ' ')
       .replace(/שריון\s*[+\-]?\d+/g, ' ')
       .replace(/armor\s*[+\-]?\d+/gi, ' ')
+      .replace(/[·•:]+\s*$/, '')
       .replace(/\s+/g, ' ')
       .trim();
     return t;
@@ -597,9 +599,9 @@ try {
   }
 
   // ════════════════════════════════════════════════════════════
-  //  v4.3: תיקון סנכרון החשכה/התעוררות בטעינת דף, הפרדת מגע אוטומטי מאנושי, סינון ציוד מיוחד מדויק ומיקום סרגל מצב ללא חפיפה
+  //  v4.5: לוכד תקשורת רשת פסיבי לקריאה בלבד (fetch/XHR/WebSocket) עם הסתרת טוקנים וכפתור העתקה ב-▶️ וב-📊
   // ════════════════════════════════════════════════════════════
-  var VERSION = '4.3';
+  var VERSION = '4.5';
   var LS = 'cotkhp_';
   function lsGet(k, d) {
     try { var v = localStorage.getItem(LS + k); return v === null ? d : JSON.parse(v); } catch (e) { return d; }
@@ -610,6 +612,320 @@ try {
       return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
     });
   }
+
+  // ── לוכד תקשורת רשת פסיבי (קריאה בלבד: fetch / XHR / WebSocket, עם הסתרת טוקנים) ──
+  var NET_MAX_MEM = 40;
+  var NET_MAX_LS = 25;
+  var NET_ASSET_RE = /\.(?:png|jpe?g|gif|webp|svg|ico|css|m?js|woff2?|ttf|eot|otf|mp3|ogg|wav|mp4|webm|map)(?:[?#]|$)/i;
+  var NET_SKIP_HOST_RE = /google-analytics|googletagmanager|doubleclick|clarity\.ms|sentry\.io|fonts\.google|fonts\.gstatic|facebook\.net|cloudflareinsights/i;
+  var NET_REDACT_QS_RE = /([?&](?:apikey|api_key|access_token|refresh_token|id_token|session_token|auth_token|token|jwt|secret|password|auth|key)=)([^&]+)/gi;
+  var NET_REDACT_JSON_RE = /("(?:access_token|refresh_token|id_token|session_token|auth_token|password|passwd|secret|apikey|api_key|authorization|cookie|email)"\s*:\s*")([^"]*)(")/gi;
+  var NET_REDACT_BEARER_RE = /(Bearer\s+)[A-Za-z0-9._\-]{16,}/gi;
+  var NET_WS_PING_RE = /^(?:2|3|ping|pong|\{"type"\s*:\s*"(?:ping|pong)"\})$/i;
+  var netSaveTm = 0;
+
+  function isInterestingNetUrl(rawUrl) {
+    if (!rawUrl) return false;
+    var u = String(rawUrl);
+    if (u.indexOf('data:') === 0 || u.indexOf('blob:') === 0) return false;
+    if (NET_SKIP_HOST_RE.test(u)) return false;
+    if (NET_ASSET_RE.test(u)) return false;
+    return true;
+  }
+
+  function redactNetUrl(rawUrl) {
+    var u = String(rawUrl || '');
+    u = u.replace(NET_REDACT_QS_RE, '$1[REDACTED]');
+    return u.slice(0, 320);
+  }
+
+  function redactNetStr(raw, maxLen) {
+    if (raw === null || raw === undefined) return '';
+    var s = String(raw);
+    s = s.replace(NET_REDACT_JSON_RE, '$1[REDACTED]$3');
+    s = s.replace(NET_REDACT_BEARER_RE, '$1[REDACTED]');
+    if (maxLen && s.length > maxLen) {
+      return s.slice(0, maxLen) + '...[+' + (s.length - maxLen) + 'c]';
+    }
+    return s;
+  }
+
+  function serializeReqBody(body) {
+    if (body === null || body === undefined) return '';
+    if (typeof body === 'string') return redactNetStr(body, 1500);
+    try {
+      if (typeof URLSearchParams !== 'undefined' && body instanceof URLSearchParams) {
+        return redactNetStr(body.toString(), 1500);
+      }
+      if (typeof FormData !== 'undefined' && body instanceof FormData) {
+        var parts = [];
+        if (typeof body.forEach === 'function') {
+          body.forEach(function (v, k) {
+            parts.push(String(k) + '=' + (typeof v === 'string' ? v.slice(0, 120) : '[File]'));
+          });
+        }
+        return redactNetStr(parts.join('&'), 1500);
+      }
+      if (typeof ArrayBuffer !== 'undefined' && (body instanceof ArrayBuffer || ArrayBuffer.isView(body))) {
+        return '[binary ' + (body.byteLength || 0) + 'b]';
+      }
+      if (typeof Blob !== 'undefined' && body instanceof Blob) {
+        return '[blob ' + (body.size || 0) + 'b]';
+      }
+    } catch (e) {}
+    return redactNetStr(String(body), 1500);
+  }
+
+  function fmtNetTs(t) {
+    var d = new Date(t);
+    var p2 = function (n) { return (n < 10 ? '0' : '') + n; };
+    var p3 = function (n) { return (n < 10 ? '00' : n < 100 ? '0' : '') + n; };
+    return p2(d.getHours()) + ':' + p2(d.getMinutes()) + ':' + p2(d.getSeconds()) + '.' + p3(d.getMilliseconds());
+  }
+
+  function scheduleNetPersist() {
+    clearTimeout(netSaveTm);
+    netSaveTm = setTimeout(function () {
+      netSaveTm = 0;
+      try {
+        var hk = window.__cotkNetHook;
+        if (!hk || !Array.isArray(hk.logs)) return;
+        lsSet('netlog', hk.logs.slice(-NET_MAX_LS));
+      } catch (e) {}
+    }, 600);
+  }
+
+  function pushNetEntry(entry) {
+    var hk = window.__cotkNetHook;
+    if (!hk) return entry;
+    hk.logs.push(entry);
+    if (hk.logs.length > NET_MAX_MEM) {
+      hk.logs = hk.logs.slice(-NET_MAX_MEM);
+    }
+    scheduleNetPersist();
+    return entry;
+  }
+
+  function installNetHook() {
+    var hk = window.__cotkNetHook;
+    if (hk && hk.installed) return hk;
+    var prevLogs = lsGet('netlog', []);
+    if (!Array.isArray(prevLogs)) prevLogs = [];
+    hk = {
+      installed: true,
+      logs: prevLogs.slice(-NET_MAX_MEM),
+      origFetch: typeof window.fetch === 'function' ? window.fetch : null,
+      origXhrOpen: typeof XMLHttpRequest !== 'undefined' ? XMLHttpRequest.prototype.open : null,
+      origXhrSend: typeof XMLHttpRequest !== 'undefined' ? XMLHttpRequest.prototype.send : null,
+      origWs: typeof window.WebSocket === 'function' ? window.WebSocket : null,
+      origWsSend: typeof WebSocket !== 'undefined' ? WebSocket.prototype.send : null
+    };
+    window.__cotkNetHook = hk;
+
+    if (hk.origFetch) {
+      window.fetch = function (input, init) {
+        var p = hk.origFetch.apply(this, arguments);
+        try {
+          var url = '';
+          var method = 'GET';
+          var reqBody = '';
+          if (typeof input === 'string') {
+            url = input;
+          } else if (input && typeof input === 'object') {
+            url = input.url || '';
+            if (input.method) method = String(input.method);
+          }
+          if (init && typeof init === 'object') {
+            if (init.method) method = String(init.method);
+            if ('body' in init && init.body !== undefined) reqBody = serializeReqBody(init.body);
+          }
+          if (isInterestingNetUrl(url)) {
+            var t0 = Date.now();
+            var entry = pushNetEntry({
+              kind: 'fetch',
+              t: t0,
+              ts: fmtNetTs(t0),
+              m: method.toUpperCase(),
+              url: redactNetUrl(url),
+              req: reqBody,
+              st: 0,
+              ms: 0,
+              res: ''
+            });
+            if (p && typeof p.then === 'function') {
+              p.then(function (res) {
+                try {
+                  entry.st = res ? (res.status || 0) : 0;
+                  entry.ms = Date.now() - t0;
+                  var ct = (res && res.headers && typeof res.headers.get === 'function')
+                    ? (res.headers.get('content-type') || '') : '';
+                  if (!/image|audio|video|font|octet-stream/i.test(ct) && res && typeof res.clone === 'function') {
+                    res.clone().text().then(function (txt) {
+                      entry.res = redactNetStr(txt, 2500);
+                      scheduleNetPersist();
+                    }, function () {});
+                  } else {
+                    scheduleNetPersist();
+                  }
+                } catch (e1) {}
+              }, function (err) {
+                try {
+                  entry.st = -1;
+                  entry.ms = Date.now() - t0;
+                  entry.res = redactNetStr(err && err.message ? err.message : String(err), 300);
+                  scheduleNetPersist();
+                } catch (e2) {}
+              });
+            }
+          }
+        } catch (e0) {}
+        return p;
+      };
+    }
+
+    if (hk.origXhrOpen && hk.origXhrSend) {
+      XMLHttpRequest.prototype.open = function (method, url) {
+        try {
+          this.__cotkNet = {
+            m: String(method || 'GET').toUpperCase(),
+            url: String(url || '')
+          };
+        } catch (e) {}
+        return hk.origXhrOpen.apply(this, arguments);
+      };
+      XMLHttpRequest.prototype.send = function (body) {
+        try {
+          var meta = this.__cotkNet;
+          if (meta && isInterestingNetUrl(meta.url)) {
+            var t0 = Date.now();
+            var xhr = this;
+            var entry = pushNetEntry({
+              kind: 'xhr',
+              t: t0,
+              ts: fmtNetTs(t0),
+              m: meta.m,
+              url: redactNetUrl(meta.url),
+              req: serializeReqBody(body),
+              st: 0,
+              ms: 0,
+              res: ''
+            });
+            xhr.addEventListener('loadend', function () {
+              try {
+                entry.st = xhr.status || 0;
+                entry.ms = Date.now() - t0;
+                var rt = xhr.responseType || '';
+                if (rt === '' || rt === 'text') {
+                  entry.res = redactNetStr(xhr.responseText || '', 2500);
+                } else if (rt === 'json' && xhr.response !== null && xhr.response !== undefined) {
+                  entry.res = redactNetStr(JSON.stringify(xhr.response), 2500);
+                } else {
+                  entry.res = '[' + rt + ']';
+                }
+                scheduleNetPersist();
+              } catch (e1) {}
+            });
+          }
+        } catch (e0) {}
+        return hk.origXhrSend.apply(this, arguments);
+      };
+    }
+
+    if (hk.origWsSend) {
+      WebSocket.prototype.send = function (data) {
+        try {
+          if (typeof data === 'string' && !NET_WS_PING_RE.test(data.trim())) {
+            var t0 = Date.now();
+            pushNetEntry({
+              kind: 'ws_out',
+              t: t0,
+              ts: fmtNetTs(t0),
+              m: 'WS>',
+              url: redactNetUrl(this && this.url ? this.url : ''),
+              req: redactNetStr(data, 1500),
+              st: 0,
+              ms: 0,
+              res: ''
+            });
+          }
+        } catch (e) {}
+        return hk.origWsSend.apply(this, arguments);
+      };
+    }
+
+    if (hk.origWs) {
+      var OrigWS = hk.origWs;
+      var WrappedWS = function (url, protocols) {
+        var ws = arguments.length > 1 ? new OrigWS(url, protocols) : new OrigWS(url);
+        try {
+          var wUrl = redactNetUrl(url);
+          ws.addEventListener('message', function (ev) {
+            try {
+              if (ev && typeof ev.data === 'string' && !NET_WS_PING_RE.test(ev.data.trim())) {
+                var t0 = Date.now();
+                pushNetEntry({
+                  kind: 'ws_in',
+                  t: t0,
+                  ts: fmtNetTs(t0),
+                  m: 'WS<',
+                  url: wUrl,
+                  req: '',
+                  st: 0,
+                  ms: 0,
+                  res: redactNetStr(ev.data, 2500)
+                });
+              }
+            } catch (e1) {}
+          });
+        } catch (e0) {}
+        return ws;
+      };
+      WrappedWS.prototype = OrigWS.prototype;
+      WrappedWS.CONNECTING = OrigWS.CONNECTING;
+      WrappedWS.OPEN = OrigWS.OPEN;
+      WrappedWS.CLOSING = OrigWS.CLOSING;
+      WrappedWS.CLOSED = OrigWS.CLOSED;
+      window.WebSocket = WrappedWS;
+    }
+
+    return hk;
+  }
+
+  function uninstallNetHook() {
+    clearTimeout(netSaveTm);
+    netSaveTm = 0;
+    var hk = window.__cotkNetHook;
+    if (!hk || !hk.installed) return;
+    try { if (hk.origFetch) window.fetch = hk.origFetch; } catch (e1) {}
+    try { if (hk.origXhrOpen) XMLHttpRequest.prototype.open = hk.origXhrOpen; } catch (e2) {}
+    try { if (hk.origXhrSend) XMLHttpRequest.prototype.send = hk.origXhrSend; } catch (e3) {}
+    try { if (hk.origWsSend) WebSocket.prototype.send = hk.origWsSend; } catch (e4) {}
+    try { if (hk.origWs) window.WebSocket = hk.origWs; } catch (e5) {}
+    try { delete window.__cotkNetHook; } catch (e6) {}
+  }
+
+  function getNetLogs() {
+    var hk = window.__cotkNetHook;
+    return (hk && Array.isArray(hk.logs)) ? hk.logs : [];
+  }
+
+  function clearNetLogs() {
+    var hk = window.__cotkNetHook;
+    if (hk && Array.isArray(hk.logs)) hk.logs = [];
+    lsSet('netlog', []);
+  }
+
+  function dumpNetLog() {
+    var logs = getNetLogs();
+    return JSON.stringify({
+      version: VERSION,
+      mode: 'read-only',
+      count: logs.length,
+      logs: logs
+    }, null, 1);
+  }
+
+  installNetHook();
 
   var enabled = lsGet('enabled', true);
   var collapsed = lsGet('collapsed', false);
@@ -1723,6 +2039,7 @@ try {
   var autoState = 'idle';
   var autoStatus = 'כבוי';
   var autoCycles = 0;
+  var autoLoggedCount = 0;
   var autoSessionId = '';
   var awaitingRoundResult = false;
   var roundStartAt = 0;
@@ -1731,6 +2048,7 @@ try {
   var clearRoundsArm = 0;
   var vicStableText = '';
   var vicStableSince = 0;
+  var vicNotReadySince = 0;
   var autoPhaseAt = 0;
   var lastClickedVicSig = '';
   var sawVictoryGone = true;
@@ -1754,6 +2072,7 @@ try {
       run: !!autoRun,
       state: autoState,
       cycles: autoCycles,
+      logged: autoLoggedCount,
       sid: autoSessionId,
       awaiting: !!awaitingRoundResult,
       rStart: roundStartAt,
@@ -1951,14 +2270,18 @@ try {
   }
 
   // ── ניתוח מלא של מסך הניצחון: זמן קרב, אויב, ניסיון, זהב, שלל נוסף וציוד מיוחד ──
-  var VIC_NOISE_RE = /^(?:ניצחון!?|victory!?|שלל(?:\s+[\u0590-\u05FF\s]{1,24})?|אסוף(?:\s+את)?\s+השלל.*|הילחם שוב|אוטומט|auto|afk|ביטול|המשך|סגור|שופר.*|מתוכם.*|מתכונת\s+הזהב.*|בונוס.*|עלית\s+לרמה.*|רמה\s*\d+.*|level\s*\d+.*|[✨✦✧◆♦★☆•·\-–—]+)$/i;
+  var VIC_NOISE_RE = /^(?:ניצחון!?|victory!?|שלל(?:\s+[\u0590-\u05FF\s]{1,24})?|אסוף(?:\s+את)?\s+השלל.*|הילחם שוב|אוטומט|auto|afk|ביטול|המשך|סגור|שופר.*|מתוכם.*|מתכונת\s+הזהב.*|בונוס.*|עלית\s+לרמה.*|רמה\s*\d+.*|level\s*\d+.*|ציוד\s+שנמצא:?|ציוד\s+חדש:?|ציוד\s+מיוחד:?|שלל\s+מיוחד:?|חפצים\s+שנמצאו:?|מציאה\s+נדירה:?|טוען.*|loading.*|[✨✦✧◆♦★☆•·.\-–—…]+)$/i;
   var VIC_PURE_NUM_RE = /^[+\-]?\s*\d[\d,]*(?:\.\d+)?\s*(?:[kKmMbB]|אלף|מיליון)?$/;
   var VIC_PCT_RE = /^[\s()\[\]+\-]*\d+(?:[.,]\d+)?\s*%[\s()\[\]]*$/;
   var VIC_XP_LBL_RE = /^(?:נקודות\s*)?(?:ניסיון|xp|exp|experience)$/i;
   var VIC_GOLD_LBL_RE = /^(?:זהב|gold|מטבעות)$/i;
   var VIC_GEAR_KW_RE = /ציוד|חפץ|נדיר|אפי|אגדי|מיתי|עתיק|ייחודי|סט|נשק|שריון|חרב|גרזן|קשת|מטה|מגן|קסדה|מגפיים|כפפות|טבעת|שרשרת|תליון|חגורה|גלימה|מגילה|מפתח|תיבת\s+אוצר|אבן|רליק|שריד|תכשיט|כובע|מכנס|rare|epic|legendary|mythic|unique|weapon|armor|ring|amulet|helm|shield|boots|gloves|scroll|relic|equipment|item/i;
+  var VIC_LOADING_RE = /[•·]{3}|\.{3}|…|טוען|loading/i;
+  var VIC_DEFEATED_LINE_RE = /(?:^|\s)(?:הובסו|הובס|נוצחו|נוצח|defeated)(?:[\s!.,:]|$)/i;
+  var VIC_TIME_LINE_RE = /^(?:זמן הקרב|battle time)(?:[\s:：]|$)/i;
+  var VIC_FROM_LINE_RE = /^מתוכם(?:[\s:：]|$)/i;
 
-  function parseVictoryLoot(container) {
+  function parseVictoryLoot(container, previewOnly) {
     var raw = '';
     try {
       raw = (typeof container.innerText === 'string' && container.innerText) ? container.innerText : (container.textContent || '');
@@ -1966,7 +2289,9 @@ try {
       raw = (container && container.textContent) || '';
     }
     raw = raw.replace(/\u00a0/g, ' ').replace(/[\u200e\u200f]/g, '');
-    lsSet('autovicraw', { t: Date.now(), text: raw.slice(0, 1200) });
+    if (!previewOnly) {
+      lsSet('autovicraw', { t: Date.now(), text: raw.slice(0, 1400) });
+    }
 
     var out = {
       enemyBase: '',
@@ -1975,11 +2300,12 @@ try {
       gold: 0,
       other: {},
       items: [],
+      isLoading: VIC_LOADING_RE.test(raw),
       raw: raw.slice(0, 900)
     };
 
     // חילוץ שם אויב מהשורה "<שם> הובסו / הובס"
-    var defM = raw.match(/([^\n\r]{2,40}?)\s+(?:הובסו|הובס|נוצחו|נוצח|defeated)\b/i);
+    var defM = raw.match(/(?:^|[\n\r])\s*([^\n\r]{2,42}?)\s+(?:הובסו|הובס|נוצחו|נוצח|defeated)(?:[\s!.,:\n\r]|$)/i);
     if (defM) {
       var candEnemy = cleanEncounterTitle(defM[1].replace(/[•·✨✦✧◆♦★☆]/g, ' ').trim());
       if (candEnemy.length >= 2 && candEnemy.length <= 40 && !/ניצחון|שלל/.test(candEnemy)) {
@@ -1997,15 +2323,15 @@ try {
       out.dur = hh * 3600 + mm * 60 + ss;
     }
 
-    // פירוק שורות וניקוי שורות בונוס ("מתוכם ..."), אחוזים וכפתורים
+    // פירוק שורות וניקוי שורות בונוס ("מתוכם ..."), זמן קרב, כותרת ניצחון ואחוזים
     var rawLines = raw.split(/[\n\r]+/);
     var lines = [];
     for (var i = 0; i < rawLines.length; i++) {
-      var ln = rawLines[i].replace(/[•·✨✦✧◆♦★☆]/g, ' ').replace(/\s+/g, ' ').trim();
+      var ln = rawLines[i].replace(/[•·✨✦✧◆♦★☆…]/g, ' ').replace(/\s+/g, ' ').trim();
       if (!ln) continue;
-      if (/^מתוכם\b/i.test(ln)) continue;
-      if (/^(?:זמן הקרב|battle time)\b/i.test(ln)) continue;
-      if (/(?:הובסו|הובס|נוצחו|נוצח|defeated)\b/i.test(ln) && ln.length < 48) continue;
+      if (VIC_FROM_LINE_RE.test(ln)) continue;
+      if (VIC_TIME_LINE_RE.test(ln)) continue;
+      if (VIC_DEFEATED_LINE_RE.test(ln) && ln.length < 52) continue;
       if (VIC_PCT_RE.test(ln)) continue;
       if (VIC_NOISE_RE.test(ln)) continue;
       lines.push(ln);
@@ -2031,9 +2357,10 @@ try {
     }
 
     function addSpecialItem(txt, fromExplicit) {
-      var c = String(txt || '').replace(/[•·✨✦✧◆♦★☆]/g, ' ').replace(/\s+/g, ' ').trim();
+      var c = String(txt || '').replace(/[•·✨✦✧◆♦★☆…]/g, ' ').replace(/\s+/g, ' ').trim();
       if (c.length < 2 || c.length > 85) return;
       if (VIC_NOISE_RE.test(c) || VIC_PCT_RE.test(c) || VIC_PURE_NUM_RE.test(c)) return;
+      if (VIC_TIME_LINE_RE.test(c) || VIC_DEFEATED_LINE_RE.test(c) || VIC_FROM_LINE_RE.test(c)) return;
       if (VIC_XP_LBL_RE.test(c) || VIC_GOLD_LBL_RE.test(c)) return;
       if (/\(\s*[+\-]?\d+(?:\.\d+)?%\s*\)/.test(c) && !VIC_GEAR_KW_RE.test(c)) return;
       if (/^(?:קופסאות מתנה|יהלומי יצירה|יהלומים ירוקים|יהלומים|שיקויים|שיקויים שהוצאו|קרבות|זמן הקרב|בונוסים?)$/i.test(c)) return;
@@ -2073,7 +2400,7 @@ try {
 
       if (pendNum !== null) {
         if (VIC_GEAR_KW_RE.test(line)) {
-          addSpecialItem(line + (pendNum > 1 ? ' ×' + pendNum : ''));
+          addSpecialItem(line + (pendNum > 1 ? ' ×' + pendNum : ''), true);
         } else {
           assignLoot(line, pendNum);
         }
@@ -2087,7 +2414,7 @@ try {
       }
 
       if (VIC_GEAR_KW_RE.test(line)) {
-        addSpecialItem(line);
+        addSpecialItem(line, true);
       } else {
         pendLbl = line;
       }
@@ -2095,15 +2422,17 @@ try {
     if (pendLbl) addSpecialItem(pendLbl);
 
     // סריקה משלימה של תגיות title / alt של חפצי ציוד בתוך חלון הניצחון
-    try {
-      if (container && container.querySelectorAll) {
-        var titled = container.querySelectorAll('[title], img[alt]');
-        for (var ti = 0; ti < Math.min(titled.length, 40); ti++) {
-          var attr = (titled[ti].getAttribute('title') || titled[ti].getAttribute('alt') || '').trim();
-          if (attr && VIC_GEAR_KW_RE.test(attr)) addSpecialItem(attr);
+    if (!previewOnly) {
+      try {
+        if (container && container.querySelectorAll) {
+          var titled = container.querySelectorAll('[title], img[alt]');
+          for (var ti = 0; ti < Math.min(titled.length, 40); ti++) {
+            var attr = (titled[ti].getAttribute('title') || titled[ti].getAttribute('alt') || '').trim();
+            if (attr && VIC_GEAR_KW_RE.test(attr)) addSpecialItem(attr, true);
+          }
         }
-      }
-    } catch (e2) {}
+      } catch (e2) {}
+    }
 
     // צירוף מציאות נדירות שנקלטו במהלך הקרב
     for (var ri = 0; ri < battleRareFinds.length; ri++) {
@@ -2129,7 +2458,7 @@ try {
   function recordVictoryRound(vic, isManual) {
     if (!vic || !vic.container) return null;
     if (vic.sig && vic.sig === lastLoggedVicSig) return null;
-    var parsed = parseVictoryLoot(vic.container);
+    var parsed = parseVictoryLoot(vic.container, false);
     var now = Date.now();
     var wallDur = roundStartAt > 0 ? Math.max(1, Math.round((now - roundStartAt) / 1000)) : 0;
     var dur = parsed.dur > 0 ? parsed.dur : wallDur;
@@ -2137,16 +2466,17 @@ try {
     var rounds = lsGet('autorounds', []);
     if (rounds.length) {
       var prev = rounds[rounds.length - 1];
-      if (now - prev.t < 20000 && prev.xp === parsed.xp && prev.gold === parsed.gold && prev.dur === dur) {
+      if (now - prev.t < 15000 && prev.xp === parsed.xp && prev.gold === parsed.gold && prev.dur === dur && (parsed.xp > 0 || parsed.gold > 0)) {
         lastLoggedVicSig = vic.sig;
         return null;
       }
     }
 
+    if (!isManual) autoLoggedCount++;
     var rec = {
       id: now.toString(36) + Math.random().toString(36).slice(2, 6),
       sid: autoSessionId || (isManual ? 'manual' : 'auto'),
-      num: isManual ? 0 : Math.max(1, autoCycles),
+      num: isManual ? 0 : autoLoggedCount,
       t: now,
       src: resolveRoundSource(parsed),
       dur: dur,
@@ -2195,15 +2525,19 @@ try {
     var cText = (container.textContent || '').replace(/\s+/g, ' ').trim();
     var hasVictory = /ניצחון|victory/i.test(cText);
     var hasTime = /זמן הקרב|battle time|\b\d{1,2}:\d{2}\b/i.test(cText);
-    var hasRewards = /(?:ניסיון|\bxp\b|זהב|\bgold\b|קופסאות|יהלומ)/i.test(cText) && /\d[\d,]*/.test(cText);
     var hasOtherBtn = /הילחם שוב|AFK|אסוף את השלל|fight again/i.test(cText);
-    var ready = hasVictory && hasTime && hasRewards && hasOtherBtn;
+    var preview = parseVictoryLoot(container, true);
+    var isLoading = preview.isLoading;
+    var hasLoadedLoot = (preview.xp > 0 || preview.gold > 0 || Object.keys(preview.other).length > 0 || preview.items.length > 0);
+    var ready = hasVictory && hasTime && hasOtherBtn && !isLoading && hasLoadedLoot;
 
     return {
       btn: autoBtn,
       container: container,
       ready: ready,
-      sig: cText.slice(0, 320)
+      isLoading: isLoading,
+      hasLoadedLoot: hasLoadedLoot,
+      sig: cText.slice(0, 1200)
     };
   }
 
@@ -2452,7 +2786,7 @@ try {
     var liveSee = liveCnt
       ? ('מסך 2: כפתור \u00D7' + autoCfg.mult + ' זוהה \u2705')
       : (liveVic
-        ? (liveVic.ready ? 'מסך ניצחון מלא + אוטומט זוהו \u2705' : 'מסך ניצחון נטען...')
+        ? (liveVic.ready ? 'מסך ניצחון מלא + שלל זוהו \u2705' : (liveVic.isLoading ? 'מסך ניצחון טוען שלל (•••)...' : 'מסך ניצחון ממתין לנתוני שלל...'))
         : 'לא זוהה כרגע מסך ניצחון או \u00D7' + autoCfg.mult);
 
     h += '<div class="cx-st"><b>מסלול:</b> מסך ניצחון (תיעוד שלל + המתנה) \u2190 <b>אוטומט</b> \u2190 <b>\u00D7' + autoCfg.mult + '</b> \u2190 קרב הבא<br>' +
@@ -2502,6 +2836,10 @@ try {
     }
     h += '<span class="cx-opt" data-a="adimnow">\uD83C\uDF19 החשך מסך</span>';
     h += '<span class="cx-opt" data-a="adbg">העתק אבחון</span></div>';
+    var netCnt = getNetLogs().length;
+    h += '<div class="cx-row"><span class="cx-lbl">תקשורת רשת:</span>' +
+      '<span class="cx-opt" data-a="anet">\uD83C\uDF10 העתק תקשורת רשת (' + netCnt + ')</span>' +
+      '<span class="cx-opt" data-a="anetclr">נקה רשת</span></div>';
     h += '<div class="cx-note">כל סבב שמסתיים נרשם אוטומטית בלשונית "יומן סבבים" עם זמן הקרב, זהב, ניסיון, יהלומים, קופסאות וציוד מיוחד.</div>';
     autoEl.innerHTML = h;
   }
@@ -2527,6 +2865,8 @@ try {
     autoOpen = false;
     autoEl.style.display = 'none';
     autoCycles = 0;
+    autoLoggedCount = 0;
+    vicNotReadySince = 0;
     autoSessionId = Date.now().toString(36);
     awaitingRoundResult = !startedOnVic;
     roundStartAt = startedOnVic ? 0 : Date.now();
@@ -2591,6 +2931,8 @@ try {
     }
     autoRun = true;
     autoCycles = saved.cycles || 0;
+    autoLoggedCount = saved.logged || 0;
+    vicNotReadySince = 0;
     autoSessionId = saved.sid || Date.now().toString(36);
     awaitingRoundResult = !!saved.awaiting;
     roundStartAt = saved.rStart || 0;
@@ -2721,6 +3063,7 @@ try {
       sawVictoryGone = true;
       vicStableText = '';
       vicStableSince = 0;
+      vicNotReadySince = 0;
       autoTapAttempts = 0;
       scanRareDropBanner();
       if (autoState === 'after_auto' && now - autoPhaseAt < 5000) {
@@ -2781,13 +3124,21 @@ try {
     }
 
     if (!vic.ready) {
-      vicStableText = '';
-      vicStableSince = 0;
-      autoState = 'wait_victory';
-      autoStatus = 'מסך ניצחון: ממתין שהכל יופיע...';
-      updateAutoUi();
-      scheduleAuto(380);
-      return;
+      if (!vicNotReadySince) vicNotReadySince = now;
+      var maxWaitLoot = vic.isLoading ? 20000 : 12000;
+      if (now - vicNotReadySince < maxWaitLoot) {
+        vicStableText = '';
+        vicStableSince = 0;
+        autoState = 'wait_victory';
+        autoStatus = vic.isLoading
+          ? 'מסך ניצחון: טוען שלל (•••)...'
+          : 'מסך ניצחון: ממתין לנתוני ניסיון/זהב...';
+        updateAutoUi();
+        scheduleAuto(380);
+        return;
+      }
+    } else {
+      vicNotReadySince = 0;
     }
 
     if (vic.sig !== vicStableText) {
@@ -2916,6 +3267,16 @@ try {
     else if (a === 'adim') { autoCfg.dimSec = +v || 0; lsSet('autocfg', autoCfg); renderAuto(); }
     else if (a === 'adimnow') { lastTouch = Date.now(); setScreenAwake(true); setBlackout(true); }
     else if (a === 'adbg') copyText(dumpAutoDebug());
+    else if (a === 'anet') {
+      var nl = getNetLogs();
+      if (!nl.length) toast('עדיין לא נקלטו בקשות רשת – בצע קרב אחד ונסה שוב', 2800);
+      else copyText(dumpNetLog());
+    }
+    else if (a === 'anetclr') {
+      clearNetLogs();
+      renderAuto();
+      toast('תיעוד תקשורת הרשת נוקה', 1800);
+    }
     else if (a === 'astart') startAuto();
     else if (a === 'astop') stopAuto('נעצר על ידך');
   });
@@ -3046,6 +3407,7 @@ try {
     }
     h += '<div class="cx-f"><span class="cx-c" data-a="copy">העתק נתונים</span>' +
       '<span class="cx-c" data-a="bdbg">העתק מצב קרב</span>' +
+      '<span class="cx-c" data-a="netcopy">\uD83C\uDF10 תקשורת רשת (' + getNetLogs().length + ')</span>' +
       '<span class="cx-c" data-a="dbg">העתק טקסט גולמי</span><span class="cx-c" data-a="clear">נקה הכל</span></div>';
     tb.innerHTML = h;
   }
@@ -3106,6 +3468,11 @@ try {
     else if (a === 'del') { lsSet('runs', lsGet('runs', []).filter(function (r) { return r.id !== v; })); renderTbl(); }
     else if (a === 'copy') copyText(JSON.stringify(lsGet('runs', []), null, 1));
     else if (a === 'bdbg') copyText(dumpBattleState());
+    else if (a === 'netcopy') {
+      var nl2 = getNetLogs();
+      if (!nl2.length) toast('עדיין לא נקלטו בקשות רשת – בצע קרב אחד ונסה שוב', 2800);
+      else copyText(dumpNetLog());
+    }
     else if (a === 'dbg') copyText(JSON.stringify(lsGet('debug', []), null, 1));
     else if (a === 'clear') {
       if (Date.now() - clearArm < 3000) { lsSet('runs', []); clearArm = 0; renderTbl(); toast('הנתונים נמחקו', 1800); }
@@ -3381,6 +3748,8 @@ try {
     nameq: function () { return lsGet('nameq', []); },
     groups: groups,
     rounds: function () { return lsGet('autorounds', []); },
+    netlog: getNetLogs,
+    clearNetLogs: clearNetLogs,
     startAuto: startAuto,
     stopAuto: stopAuto,
     destroy: function (reloading) {
@@ -3389,11 +3758,13 @@ try {
       clearTimeout(tmAfk);
       clearTimeout(ttT);
       clearTimeout(autoTm);
+      clearTimeout(netSaveTm);
       if (!reloading || !autoRun) {
         setScreenDimNative(false, '');
         setScreenAwake(false);
       }
       if (!reloading) {
+        uninstallNetHook();
         try { delete window.__cotkOnScreenWake; } catch (e) {}
       }
       window.removeEventListener('resize', onResize);
@@ -3410,7 +3781,7 @@ try {
     var b = document.createElement('div');
     b.setAttribute('data-cotkhp', '1');
     b.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:2147483647;background:#7f1d1d;color:#fff;font:12px/1.4 sans-serif;padding:6px 10px;direction:ltr;word-break:break-all';
-    b.textContent = 'COTK HP v4.3 load error: ' + (err && err.message ? err.message : err);
+    b.textContent = 'COTK HP v4.5 load error: ' + (err && err.message ? err.message : err);
     (document.body || document.documentElement).appendChild(b);
   } catch (e2) {}
 }
