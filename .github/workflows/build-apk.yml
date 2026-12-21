@@ -30,7 +30,7 @@ jobs:
             exit 1
           fi
           SCRIPT_VER=$( (grep -m1 -oE '@version[[:space:]]+[0-9]+(\.[0-9]+)*' _build/app/src/main/assets/hp-monitor.js || true) | awk '{print $2}' )
-          SCRIPT_VER="${SCRIPT_VER:-4.2}"
+          SCRIPT_VER="${SCRIPT_VER:-4.3}"
           VER_CODE=$(( $(date +%s) / 10 ))
           echo "SCRIPT_VER=$SCRIPT_VER" >> "$GITHUB_ENV"
           echo "VER_CODE=$VER_CODE" >> "$GITHUB_ENV"
@@ -143,8 +143,8 @@ jobs:
               private CookieManager activeCookies;
               private String hpScript = "";
               private boolean multiProfileSupported = false;
-              private boolean keepScreenOnFlag = false;
-              private boolean screenDimmed = false;
+              private volatile boolean keepScreenOnFlag = false;
+              private volatile boolean screenDimmed = false;
               private long lastDimShiftAt = 0L;
 
               private final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -249,7 +249,8 @@ jobs:
                   dimOverlay.setBackgroundColor(Color.argb(254, 0, 0, 0));
                   dimOverlay.setVisibility(View.GONE);
                   dimOverlay.setClickable(true);
-                  dimOverlay.setFocusable(true);
+                  dimOverlay.setFocusable(false);
+                  dimOverlay.setFocusableInTouchMode(false);
 
                   dimBox = new LinearLayout(this);
                   dimBox.setOrientation(LinearLayout.VERTICAL);
