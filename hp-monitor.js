@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         COTK HP Monitor (Mobile)
 // @namespace    playcotk-hp-monitor
-// @version      4.2
-// @description  מוניטור חיים צף + תיקון מצב החשכה (שכבת אנדרואיד חיצונית שהמסלול ממשיך לרוץ תחתיה) + מזעור אייקונים + יומן סבבים + משתמשים + AFK
+// @version      4.3
+// @description  מוניטור חיים צף + סבב תיקוני יציבות מלא (החשכה חיצונית, סנכרון התעוררות, סינון ציוד מיוחד, מיקום סרגל מצב ומזעור) + משתמשים + AFK
 // @match        https://www.playcotk.com/*
 // @match        https://playcotk.com/*
 // @run-at       document-idle
@@ -597,9 +597,9 @@ try {
   }
 
   // ════════════════════════════════════════════════════════════
-  //  v4.2: תיקון החשכת מסך (שכבת אנדרואיד חיצונית מחוץ ל-WebView שלא עוצרת את המשחק או הלחיצות) + הגנת שגיאות בלולאת המסלול
+  //  v4.3: תיקון סנכרון החשכה/התעוררות בטעינת דף, הפרדת מגע אוטומטי מאנושי, סינון ציוד מיוחד מדויק ומיקום סרגל מצב ללא חפיפה
   // ════════════════════════════════════════════════════════════
-  var VERSION = '4.2';
+  var VERSION = '4.3';
   var LS = 'cotkhp_';
   function lsGet(k, d) {
     try { var v = localStorage.getItem(LS + k); return v === null ? d : JSON.parse(v); } catch (e) { return d; }
@@ -693,9 +693,10 @@ try {
     '#cotkhp-auto .cx-gbadge{display:inline-block;padding:2px 7px;border-radius:10px;font-size:10px;background:rgba(192,132,252,.22);border:1px solid rgba(192,132,252,.55);color:#f3e8ff;font-weight:bold}',
     '#cotkhp-auto .cx-ldel{cursor:pointer;padding:0 6px;opacity:.75}',
     '#cotkhp-auto .cx-fbar{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}',
-    '#cotkhp-autobadge{position:fixed;left:50%;top:8px;transform:translateX(-50%);z-index:100000;',
-    'background:rgba(10,8,5,.92);border:1px solid #facc15;border-radius:14px;padding:4px 10px;',
-    'font:11px system-ui,sans-serif;color:#fde68a;direction:rtl;display:none;align-items:center;gap:8px;box-shadow:0 2px 10px rgba(0,0,0,.6)}',
+    '#cotkhp-autobadge{position:fixed;left:50%;top:50px;transform:translateX(-50%);max-width:94vw;z-index:100000;',
+    'background:rgba(10,8,5,.92);border:1px solid #facc15;border-radius:14px;padding:4px 9px;',
+    'font:11px system-ui,sans-serif;color:#fde68a;direction:rtl;display:none;align-items:center;gap:6px;white-space:nowrap;box-shadow:0 2px 10px rgba(0,0,0,.6)}',
+    '#cotkhp-ab-txt{overflow:hidden;text-overflow:ellipsis;max-width:64vw}',
     '#cotkhp-autobadge .cx-bs{padding:2px 8px;border-radius:10px;background:rgba(239,68,68,.35);border:1px solid #f87171;color:#fff;font-size:10px;cursor:pointer}',
     '#cotkhp-autobadge .cx-bd{padding:2px 7px;border-radius:10px;background:rgba(99,102,241,.32);border:1px solid #818cf8;color:#e0e7ff;font-size:11px;cursor:pointer}',
     '#cotkhp-blackout{position:fixed;left:0;top:0;right:0;bottom:0;z-index:100010;background:rgba(0,0,0,.96);',
@@ -937,10 +938,12 @@ try {
   }
   window.addEventListener('resize', onResize);
 
-  // ── מתן עדיפות מוחלטת ללחיצות המשתמש (מתעלם מלחיצות סינתטיות של המסלול האוטומטי) ──
+  // ── מתן עדיפות מוחלטת ללחיצות המשתמש (מתעלם מלחיצות אוטומטיות – גם DOM וגם native tap) ──
   var lastTouch = Date.now();
+  var ignoreTouchUntil = 0;
   function onTouch(e) {
     if (e && e.isTrusted === false) return;
+    if (Date.now() < ignoreTouchUntil) return;
     lastTouch = Date.now();
   }
   document.addEventListener('pointerdown', onTouch, { passive: true, capture: true });
@@ -1886,6 +1889,7 @@ try {
         var hit = document.elementFromPoint(cx, cy);
         var clear = !hit || hit === el || el.contains(hit) || (hit.contains && hit.contains(el));
         if (clear && !(hit && hit.closest && hit.closest('[data-cotkhp]'))) {
+          ignoreTouchUntil = Date.now() + 300;
           window.CotkAccounts.tap(cx / window.innerWidth, cy / window.innerHeight);
           return true;
         }
@@ -1947,7 +1951,7 @@ try {
   }
 
   // ── ניתוח מלא של מסך הניצחון: זמן קרב, אויב, ניסיון, זהב, שלל נוסף וציוד מיוחד ──
-  var VIC_NOISE_RE = /^(?:ניצחון!?|victory!?|שלל\s+[\u0590-\u05FF\s]{1,24}|אסוף את השלל.*|הילחם שוב|אוטומט|auto|afk|ביטול|המשך|סגור|שופר.*|מתוכם.*|[✨✦✧◆♦★☆•·\-–—]+)$/i;
+  var VIC_NOISE_RE = /^(?:ניצחון!?|victory!?|שלל(?:\s+[\u0590-\u05FF\s]{1,24})?|אסוף(?:\s+את)?\s+השלל.*|הילחם שוב|אוטומט|auto|afk|ביטול|המשך|סגור|שופר.*|מתוכם.*|מתכונת\s+הזהב.*|בונוס.*|עלית\s+לרמה.*|רמה\s*\d+.*|level\s*\d+.*|[✨✦✧◆♦★☆•·\-–—]+)$/i;
   var VIC_PURE_NUM_RE = /^[+\-]?\s*\d[\d,]*(?:\.\d+)?\s*(?:[kKmMbB]|אלף|מיליון)?$/;
   var VIC_PCT_RE = /^[\s()\[\]+\-]*\d+(?:[.,]\d+)?\s*%[\s()\[\]]*$/;
   var VIC_XP_LBL_RE = /^(?:נקודות\s*)?(?:ניסיון|xp|exp|experience)$/i;
@@ -2026,13 +2030,15 @@ try {
       return true;
     }
 
-    function addSpecialItem(txt) {
+    function addSpecialItem(txt, fromExplicit) {
       var c = String(txt || '').replace(/[•·✨✦✧◆♦★☆]/g, ' ').replace(/\s+/g, ' ').trim();
       if (c.length < 2 || c.length > 85) return;
       if (VIC_NOISE_RE.test(c) || VIC_PCT_RE.test(c) || VIC_PURE_NUM_RE.test(c)) return;
       if (VIC_XP_LBL_RE.test(c) || VIC_GOLD_LBL_RE.test(c)) return;
-      if (/^(?:קופסאות מתנה|יהלומי יצירה|יהלומים ירוקים|יהלומים|שיקויים|שיקויים שהוצאו|קרבות)$/i.test(c)) return;
+      if (/\(\s*[+\-]?\d+(?:\.\d+)?%\s*\)/.test(c) && !VIC_GEAR_KW_RE.test(c)) return;
+      if (/^(?:קופסאות מתנה|יהלומי יצירה|יהלומים ירוקים|יהלומים|שיקויים|שיקויים שהוצאו|קרבות|זמן הקרב|בונוסים?)$/i.test(c)) return;
       if (!/[A-Za-z\u0590-\u05FF]/.test(c)) return;
+      if (!fromExplicit && !VIC_GEAR_KW_RE.test(c) && c.length < 4) return;
       if (out.items.indexOf(c) === -1) out.items.push(c);
     }
 
@@ -2101,7 +2107,7 @@ try {
 
     // צירוף מציאות נדירות שנקלטו במהלך הקרב
     for (var ri = 0; ri < battleRareFinds.length; ri++) {
-      addSpecialItem(battleRareFinds[ri]);
+      addSpecialItem(battleRareFinds[ri], true);
     }
 
     return out;
@@ -2557,11 +2563,30 @@ try {
   }
 
   function resumeAutoIfNeeded() {
+    var nativeDimmed = false;
+    try {
+      if (window.CotkAccounts && typeof window.CotkAccounts.isScreenDimmed === 'function') {
+        nativeDimmed = !!window.CotkAccounts.isScreenDimmed();
+      }
+    } catch (e) {}
+
     var saved = lsGet('autostate', null);
-    if (!saved || !saved.run) return;
+    if (!saved || !saved.run) {
+      if (nativeDimmed) {
+        blackoutOn = true;
+        setBlackout(false);
+        setScreenAwake(false);
+      }
+      return;
+    }
     var age = Date.now() - (saved.hb || 0);
     if (age < 0 || age > AUTO_RESUME_TTL) {
       lsSet('autostate', { run: false, hb: Date.now() });
+      if (nativeDimmed) {
+        blackoutOn = true;
+        setBlackout(false);
+        setScreenAwake(false);
+      }
       return;
     }
     autoRun = true;
@@ -2576,11 +2601,14 @@ try {
     sawVictoryGone = saved.sawGone !== false;
     autoPhaseAt = saved.phaseAt || Date.now();
     autoStatus = 'ממשיך אחרי טעינת קרב...';
-    saveAutoPersist(true);
     if (autoCfg.keepAwake) setScreenAwake(true);
-    var nativeDimmed = false;
-    try { if (window.CotkAccounts && typeof window.CotkAccounts.isScreenDimmed === 'function') nativeDimmed = !!window.CotkAccounts.isScreenDimmed(); } catch (e) {}
-    if (saved.blackout || nativeDimmed) setBlackout(true);
+    var shouldDim = hasNativeDim ? nativeDimmed : !!saved.blackout;
+    if (shouldDim) {
+      setBlackout(true);
+    } else {
+      blackoutOn = false;
+      saveAutoPersist(true);
+    }
     updateAutoUi();
     scheduleAuto(350);
   }
@@ -3382,7 +3410,7 @@ try {
     var b = document.createElement('div');
     b.setAttribute('data-cotkhp', '1');
     b.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:2147483647;background:#7f1d1d;color:#fff;font:12px/1.4 sans-serif;padding:6px 10px;direction:ltr;word-break:break-all';
-    b.textContent = 'COTK HP v4.2 load error: ' + (err && err.message ? err.message : err);
+    b.textContent = 'COTK HP v4.3 load error: ' + (err && err.message ? err.message : err);
     (document.body || document.documentElement).appendChild(b);
   } catch (e2) {}
 }
