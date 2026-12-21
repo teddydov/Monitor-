@@ -30,7 +30,7 @@ jobs:
             exit 1
           fi
           SCRIPT_VER=$( (grep -m1 -oE '@version[[:space:]]+[0-9]+(\.[0-9]+)*' _build/app/src/main/assets/hp-monitor.js || true) | awk '{print $2}' )
-          SCRIPT_VER="${SCRIPT_VER:-4.0}"
+          SCRIPT_VER="${SCRIPT_VER:-4.2}"
           VER_CODE=$(( $(date +%s) / 10 ))
           echo "SCRIPT_VER=$SCRIPT_VER" >> "$GITHUB_ENV"
           echo "VER_CODE=$VER_CODE" >> "$GITHUB_ENV"
@@ -74,12 +74,16 @@ jobs:
           import android.content.Intent;
           import android.content.SharedPreferences;
           import android.graphics.Bitmap;
+          import android.graphics.Color;
           import android.net.Uri;
           import android.os.Bundle;
           import android.os.Handler;
           import android.os.Looper;
           import android.os.SystemClock;
+          import android.view.Gravity;
+          import android.view.InputDevice;
           import android.view.MotionEvent;
+          import android.view.View;
           import android.view.ViewGroup;
           import android.view.WindowManager;
           import android.webkit.CookieManager;
@@ -90,6 +94,8 @@ jobs:
           import android.webkit.WebView;
           import android.webkit.WebViewClient;
           import android.widget.FrameLayout;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
 
           import androidx.webkit.Profile;
           import androidx.webkit.ProfileStore;
@@ -116,6 +122,8 @@ jobs:
               private static final String KEY_ACTIVE = "active_id";
               private static final String DEFAULT_LABEL = "\u05E8\u05D0\u05E9\u05D9"; // Primary
               private static final String USER_PREFIX = "\u05DE\u05E9\u05EA\u05DE\u05E9 "; // User
+              private static final String DIM_TITLE = "\uD83C\uDF19 \u05DE\u05E6\u05D1 \u05D7\u05D9\u05E1\u05DB\u05D5\u05DF \u05D1\u05E1\u05D5\u05DC\u05DC\u05D4"; // Battery saver
+              private static final String DIM_HINT = "\u05D2\u05E2 \u05D1\u05DE\u05E1\u05DA \u05DC\u05D4\u05D0\u05E8\u05D4 \u05DE\u05D9\u05D9\u05D3\u05D9\u05EA"; // Touch to brighten
 
               private static class AccountItem {
                   final String id;
@@ -129,11 +137,15 @@ jobs:
 
               private FrameLayout rootContainer;
               private WebView webView;
+              private FrameLayout dimOverlay;
+              private LinearLayout dimBox;
+              private TextView dimStatusView;
               private CookieManager activeCookies;
               private String hpScript = "";
               private boolean multiProfileSupported = false;
               private boolean keepScreenOnFlag = false;
               private boolean screenDimmed = false;
+              private long lastDimShiftAt = 0L;
 
               private final Handler mainHandler = new Handler(Looper.getMainLooper());
               private final Object accountsLock = new Object();
@@ -158,6 +170,7 @@ jobs:
                           ViewGroup.LayoutParams.MATCH_PARENT));
                   setContentView(rootContainer);
 
+                  initDimOverlay();
                   createAndLoadWebView(activeProfileId);
               }
 
@@ -218,16 +231,112 @@ jobs:
 
                   rootContainer.removeAllViews();
                   rootContainer.addView(wv);
+                  if (dimOverlay != null) {
+                      rootContainer.addView(dimOverlay);
+                  }
                   webView = wv;
+                  applyWindowScreenState();
                   wv.loadUrl(START_URL);
+              }
+
+              @SuppressLint("ClickableViewAccessibility")
+              private void initDimOverlay() {
+                  dimOverlay = new FrameLayout(this);
+                  dimOverlay.setLayoutParams(new FrameLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT,
+                          ViewGroup.LayoutParams.MATCH_PARENT));
+                  // Alpha 254/255 looks pure black on OLED while keeping WebView underneath actively rendered
+                  dimOverlay.setBackgroundColor(Color.argb(254, 0, 0, 0));
+                  dimOverlay.setVisibility(View.GONE);
+                  dimOverlay.setClickable(true);
+                  dimOverlay.setFocusable(true);
+
+                  dimBox = new LinearLayout(this);
+                  dimBox.setOrientation(LinearLayout.VERTICAL);
+                  dimBox.setGravity(Gravity.CENTER);
+                  FrameLayout.LayoutParams boxLp = new FrameLayout.LayoutParams(
+                          ViewGroup.LayoutParams.WRAP_CONTENT,
+                          ViewGroup.LayoutParams.WRAP_CONTENT,
+                          Gravity.CENTER);
+                  dimBox.setLayoutParams(boxLp);
+                  dimBox.setPadding(36, 24, 36, 24);
+
+                  TextView titleTv = new TextView(this);
+                  titleTv.setText(DIM_TITLE);
+                  titleTv.setTextColor(Color.rgb(92, 92, 92));
+                  titleTv.setTextSize(15f);
+                  titleTv.setGravity(Gravity.CENTER);
+                  dimBox.addView(titleTv);
+
+                  dimStatusView = new TextView(this);
+                  dimStatusView.setText("");
+                  dimStatusView.setTextColor(Color.rgb(74, 74, 74));
+                  dimStatusView.setTextSize(12f);
+                  dimStatusView.setGravity(Gravity.CENTER);
+                  dimStatusView.setPadding(0, 8, 0, 0);
+                  dimBox.addView(dimStatusView);
+
+                  TextView hintTv = new TextView(this);
+                  hintTv.setText(DIM_HINT);
+                  hintTv.setTextColor(Color.rgb(58, 58, 58));
+                  hintTv.setTextSize(11f);
+                  hintTv.setGravity(Gravity.CENTER);
+                  hintTv.setPadding(0, 14, 0, 0);
+                  dimBox.addView(hintTv);
+
+                  dimOverlay.addView(dimBox);
+                  dimOverlay.setOnTouchListener(new View.OnTouchListener() {
+                      @Override
+                      public boolean onTouch(View v, MotionEvent event) {
+                          if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                              wakeFromDimOnUi();
+                          }
+                          return true;
+                      }
+                  });
+              }
+
+              private void wakeFromDimOnUi() {
+                  if (!screenDimmed) return;
+                  screenDimmed = false;
+                  applyWindowScreenState();
+                  if (webView != null) {
+                      try {
+                          webView.evaluateJavascript("if(window.__cotkOnScreenWake)window.__cotkOnScreenWake();", null);
+                      } catch (Exception ignored) {
+                      }
+                  }
+              }
+
+              private void updateDimStatusOnUi(String status) {
+                  if (dimStatusView != null && status != null) {
+                      dimStatusView.setText(status);
+                  }
+                  if (dimBox != null && screenDimmed) {
+                      long now = SystemClock.uptimeMillis();
+                      if (now - lastDimShiftAt > 45000L) {
+                          lastDimShiftAt = now;
+                          float dx = (float) ((Math.random() - 0.5) * 60.0);
+                          float dy = (float) ((Math.random() - 0.5) * 140.0);
+                          dimBox.setTranslationX(dx);
+                          dimBox.setTranslationY(dy);
+                      }
+                  }
               }
 
               private void applyWindowScreenState() {
                   try {
-                      if (keepScreenOnFlag || screenDimmed) {
+                      boolean keepOn = keepScreenOnFlag || screenDimmed;
+                      if (keepOn) {
                           getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                       } else {
                           getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                      }
+                      if (rootContainer != null) rootContainer.setKeepScreenOn(keepOn);
+                      if (webView != null) webView.setKeepScreenOn(keepOn);
+                      if (dimOverlay != null) {
+                          dimOverlay.setVisibility(screenDimmed ? View.VISIBLE : View.GONE);
+                          if (screenDimmed) dimOverlay.bringToFront();
                       }
                       WindowManager.LayoutParams lp = getWindow().getAttributes();
                       lp.screenBrightness = screenDimmed ? 0.01f : WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE;
@@ -469,6 +578,7 @@ jobs:
                               final long downTime = SystemClock.uptimeMillis();
                               try {
                                   MotionEvent down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x, y, 0);
+                                  down.setSource(InputDevice.SOURCE_TOUCHSCREEN);
                                   webView.dispatchTouchEvent(down);
                                   down.recycle();
                               } catch (Exception ignored) {
@@ -481,6 +591,7 @@ jobs:
                                       long upTime = SystemClock.uptimeMillis();
                                       try {
                                           MotionEvent up = MotionEvent.obtain(downTime, upTime, MotionEvent.ACTION_UP, x, y, 0);
+                                          up.setSource(InputDevice.SOURCE_TOUCHSCREEN);
                                           webView.dispatchTouchEvent(up);
                                           up.recycle();
                                       } catch (Exception ignored) {
@@ -508,9 +619,38 @@ jobs:
                           @Override
                           public void run() {
                               screenDimmed = dim;
+                              if (dim) lastDimShiftAt = 0L;
                               applyWindowScreenState();
                           }
                       });
+                  }
+
+                  @JavascriptInterface
+                  public void setNativeDim(final boolean dim, final String status) {
+                      mainHandler.post(new Runnable() {
+                          @Override
+                          public void run() {
+                              screenDimmed = dim;
+                              if (dim) lastDimShiftAt = 0L;
+                              applyWindowScreenState();
+                              if (dim) updateDimStatusOnUi(status);
+                          }
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public void setDimStatus(final String status) {
+                      mainHandler.post(new Runnable() {
+                          @Override
+                          public void run() {
+                              updateDimStatusOnUi(status);
+                          }
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public boolean isScreenDimmed() {
+                      return screenDimmed;
                   }
               }
 
@@ -538,6 +678,10 @@ jobs:
 
               @Override
               public void onBackPressed() {
+                  if (screenDimmed) {
+                      wakeFromDimOnUi();
+                      return;
+                  }
                   if (webView != null && webView.canGoBack()) {
                       webView.goBack();
                   } else {
