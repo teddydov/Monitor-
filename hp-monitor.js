@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         COTK HP Monitor (Mobile)
 // @namespace    playcotk-hp-monitor
-// @version      4.13
-// @description  מוניטור חיים צף + תיעוד ריצות האוטומט בלבד (×1/×5/×60), חישוב רווח לשעה בפועל לפי יצור והשוואה ישירה מול AFK המוביל + שמירת דמויות ברקע + מגה מוות + החשכה
+// @version      4.14
+// @description  מוניטור חיים צף + זיהוי דרגת קרב משופר (מגה מוות/גיהנום/סיוט/רגיל מה-DOM, URL ומצב הקרב ללא איפוס מוקדם) + תיעוד אוטומט והשוואה מול AFK + שמירת דמויות ברקע
 // @match        https://www.playcotk.com/*
 // @match        https://playcotk.com/*
 // @run-at       document-idle
@@ -28,90 +28,232 @@ try {
   var DIFF_NIGHT = 'סיוט';
   var DIFF_NORM = 'רגיל';
   var DIFF_SUFFIX_RE = /\s*\((רגיל|סיוט|גיהנום|מגה מוות)\)\s*$/;
-  var MEGA_BADGE_RE = /(?:מגה[\s\-–—]*מוות|mega[\s\-–—_]*death)[\s\u200e\u200f\u00a0·•\-()\[\]:]*(?:פי|x|×)[\s\u200e\u200f\u00a0]*\d|(?:פי|x|×)[\s\u200e\u200f\u00a0]*[\d.]+[\s\u200e\u200f\u00a0·•\-()\[\]:]*(?:מגה[\s\-–—]*מוות|mega[\s\-–—_]*death)/i;
-  var HELL_BADGE_RE = /(?:גיהנום|hell)[\s\u200e\u200f\u00a0·•\-]*(?:פי|x|×)[\s\u200e\u200f\u00a0]*\d|(?:פי|x|×)[\s\u200e\u200f\u00a0]*[\d.]+[\s\u200e\u200f\u00a0·•\-]*(?:גיהנום|hell)/i;
-  var NIGHT_BADGE_RE = /(?:סיוט|nightmare)[\s\u200e\u200f\u00a0·•\-]*(?:פי|x|×)[\s\u200e\u200f\u00a0]*\d|(?:פי|x|×)[\s\u200e\u200f\u00a0]*[\d.]+[\s\u200e\u200f\u00a0·•\-]*(?:סיוט|nightmare)/i;
+
+  var MEGA_WORDS_RE = /מגה[\s\-–—"'״·•]*מוות|mega[\s\-–—_]*death/i;
+  var HELL_WORDS_RE = /גיהי?נום|\bhell\b/i;
+  var NIGHT_WORDS_RE = /סיוט|\bnightmare\b/i;
+
+  var MULT_TOK = '(?:(?:פי|x|×)\\s*\\d+(?:[.,]\\d+)?|\\d+(?:[.,]\\d+)?\\s*[x×])';
+  var GAP_TOK = '[^\\n\\r]{0,16}?';
+  var MEGA_BADGE_RE = new RegExp('(?:מגה[\\s\\-–—"\'״·•]*מוות|mega[\\s\\-–—_]*death)' + GAP_TOK + MULT_TOK + '|' + MULT_TOK + GAP_TOK + '(?:מגה[\\s\\-–—"\'״·•]*מוות|mega[\\s\\-–—_]*death)', 'i');
+  var HELL_BADGE_RE = new RegExp('(?:גיהי?נום|\\bhell\\b)' + GAP_TOK + MULT_TOK + '|' + MULT_TOK + GAP_TOK + '(?:גיהי?נום|\\bhell\\b)', 'i');
+  var NIGHT_BADGE_RE = new RegExp('(?:סיוט|\\bnightmare\\b)' + GAP_TOK + MULT_TOK + '|' + MULT_TOK + GAP_TOK + '(?:סיוט|\\bnightmare\\b)', 'i');
+
+  var PILL_MEGA_RE = /^(?:(?:מצב|דרגת|רמת|קושי)\s+)?(?:מגה[\s\-–—"'״·•]*מוות|mega[\s\-–—_]*death)(?:\s*[:·•\-–—()\[\]]*\s*(?:פי\s*\d+(?:[.,]\d+)?|[x×]\s*\d+(?:[.,]\d+)?|\d+(?:[.,]\d+)?\s*[x×]))?$/i;
+  var PILL_HELL_RE = /^(?:(?:מצב|דרגת|רמת|קושי)\s+)?(?:גיהי?נום|hell)(?:\s*[:·•\-–—()\[\]]*\s*(?:פי\s*\d+(?:[.,]\d+)?|[x×]\s*\d+(?:[.,]\d+)?|\d+(?:[.,]\d+)?\s*[x×]))?$/i;
+  var PILL_NIGHT_RE = /^(?:(?:מצב|דרגת|רמת|קושי)\s+)?(?:סיוט|nightmare)(?:\s*[:·•\-–—()\[\]]*\s*(?:פי\s*\d+(?:[.,]\d+)?|[x×]\s*\d+(?:[.,]\d+)?|\d+(?:[.,]\d+)?\s*[x×]))?$/i;
+  var DIFF_CHAT_SKIP_RE = /שידור|מלחמת טירות|מציאה נדירה|ניצח את|הביס את|נכנס ל|יצא לקרב|שיגר על|הפרס\s+כמו\s+בגיהי?נום|תגמול\s+כמו\s+בגיהי?נום|בזמן שלא היית/i;
 
   var diffCacheKey = '';
   var diffCacheVal = DIFF_NORM;
   var diffRetryAt = 0;
+  var lastDiffWasFresh = false;
+  var lastBsCtxDiffKeys = null;
 
   function normDiffVal(v) {
     if (typeof v !== 'string') return '';
-    if (/מגה[\s\-–—]*מוות|mega[\s\-–—_]*death/i.test(v)) return DIFF_MEGA;
-    if (/גיהנום|hell/i.test(v)) return DIFF_HELL;
-    if (/סיוט|nightmare/i.test(v)) return DIFF_NIGHT;
-    if (/רגיל|normal/i.test(v)) return DIFF_NORM;
+    if (v.length > 48) return '';
+    if (MEGA_WORDS_RE.test(v)) return DIFF_MEGA;
+    if (HELL_WORDS_RE.test(v)) return DIFF_HELL;
+    if (NIGHT_WORDS_RE.test(v)) return DIFF_NIGHT;
+    if (/רגיל|\bnormal\b/i.test(v)) return DIFF_NORM;
     return '';
   }
 
-  function detectDifficultyFromObj(obj) {
+  function detectDifficultyFromUrl() {
+    try {
+      var u = (window.location.search || '') + ' ' + (window.location.hash || '');
+      if (!u || u.length < 3) return '';
+      var decoded = u;
+      try { decoded = decodeURIComponent(u); } catch (e0) {}
+      if (/(?:diff|difficulty|mode|tier)=[^&]*?(?:mega|מגה)/i.test(decoded) || /[?&#](?:mega|megadeath|mega_death)=(?:1|true)/i.test(decoded)) return DIFF_MEGA;
+      if (/(?:diff|difficulty|mode|tier)=[^&]*?(?:hell|גיהי?נום)/i.test(decoded) || /[?&#](?:hell|isHell)=(?:1|true)/i.test(decoded)) return DIFF_HELL;
+      if (/(?:diff|difficulty|mode|tier)=[^&]*?(?:nightmare|סיוט)/i.test(decoded) || /[?&#](?:nightmare|isNightmare)=(?:1|true)/i.test(decoded)) return DIFF_NIGHT;
+    } catch (e) {}
+    return '';
+  }
+
+  function detectDifficultyFromObj(obj, collectKeys) {
     if (!obj || typeof obj !== 'object') return '';
-    var keys = ['difficulty', 'battle_difficulty', 'battleDifficulty', 'diff', 'mode', 'tier'];
-    for (var i = 0; i < keys.length; i++) {
-      var d = normDiffVal(obj[keys[i]]);
-      if (d) return d;
+    var priorityKeys = [
+      'difficulty', 'battle_difficulty', 'battleDifficulty', 'combat_difficulty', 'combatDifficulty',
+      'fight_difficulty', 'fightDifficulty', 'zone_difficulty', 'desert_difficulty', 'forest_difficulty',
+      'map_difficulty', 'selected_difficulty', 'selectedDifficulty', 'difficulty_mode', 'difficultyMode',
+      'battle_mode', 'battleMode', 'diff', 'mode', 'tier'
+    ];
+    for (var i = 0; i < priorityKeys.length; i++) {
+      var pk = priorityKeys[i];
+      if (pk in obj) {
+        if (collectKeys) collectKeys[pk] = obj[pk];
+        var d = normDiffVal(obj[pk]);
+        if (d) return d;
+      }
     }
-    if (obj.isMegaDeath === true || obj.megaDeath === true || obj.mega_death === true) return DIFF_MEGA;
-    if (obj.isHell === true || obj.hell === true) return DIFF_HELL;
-    if (obj.isNightmare === true || obj.nightmare === true) return DIFF_NIGHT;
+    if (obj.isMegaDeath === true || obj.megaDeath === true || obj.mega_death === true || obj.megadeath === true) return DIFF_MEGA;
+    if (obj.isHell === true || obj.hell === true || obj.hell_mode === true || obj.hellMode === true) return DIFF_HELL;
+    if (obj.isNightmare === true || obj.nightmare === true || obj.nightmare_mode === true || obj.nightmareMode === true) return DIFF_NIGHT;
+
+    // סריקת מפתחות נוספים באובייקט (עד 45 מפתחות) למקרה שהמשחק שינה שם שדה
+    var ks = Object.keys(obj);
+    var maxK = Math.min(ks.length, 45);
+    for (var j = 0; j < maxK; j++) {
+      var k = ks[j];
+      if (k === 'log' || k === 'battle_state' || k === 'visited_memories' || k === 'regular_items') continue;
+      if (!/diff|tier|hell|night|mega|death|battle.?mode|hard/i.test(k)) continue;
+      var v = obj[k];
+      if (collectKeys && (typeof v === 'string' || typeof v === 'boolean' || typeof v === 'number')) {
+        collectKeys[k] = v;
+      }
+      if (typeof v === 'string') {
+        var dv = normDiffVal(v);
+        if (dv) return dv;
+      } else if (v === true) {
+        if (/mega|death/i.test(k)) return DIFF_MEGA;
+        if (/hell/i.test(k)) return DIFF_HELL;
+        if (/night/i.test(k)) return DIFF_NIGHT;
+      }
+    }
     return '';
   }
 
-  var MEGA_WORDS_RE = /מגה[\s\-–—]*מוות|mega[\s\-–—_]*death/i;
+  function cleanPillText(raw) {
+    return String(raw || '')
+      .replace(/[\u200e\u200f\u00a0\uFE0F]/g, ' ')
+      .replace(/[^\u0590-\u05FFA-Za-z0-9xX×·•\-–—:()\[\]\s.,]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
 
   function matchDiffInText(tc, allowBareMega) {
     if (!tc) return '';
     if (MEGA_BADGE_RE.test(tc)) return DIFF_MEGA;
-    if (allowBareMega && MEGA_WORDS_RE.test(tc)) return DIFF_MEGA;
-    if (tc.indexOf('פי') === -1 && tc.indexOf('×') === -1 && tc.indexOf('x') === -1 && tc.indexOf('X') === -1) return '';
+    if (allowBareMega && MEGA_WORDS_RE.test(tc) && !DIFF_CHAT_SKIP_RE.test(tc)) return DIFF_MEGA;
     if (HELL_BADGE_RE.test(tc)) return DIFF_HELL;
     if (NIGHT_BADGE_RE.test(tc)) return DIFF_NIGHT;
     return '';
   }
 
-  // סריקת דרגה מהירה (רצה פעם אחת בתחילת קרב / שינוי אויב, ללא XPath וללא Reflow)
-  function scanDifficultyNearBar(firstBar) {
-    var n = firstBar;
-    for (var up = 0; n && n !== document.body && up < 14; up++, n = n.parentElement) {
-      if (n.getAttribute && n.getAttribute('data-cotkhp')) continue;
-      var tc = n.textContent || '';
-      if (tc.length > 60000) break;
-      var hit = matchDiffInText(tc, tc.length <= 12000);
-      if (hit) return hit;
+  function matchStandalonePill(tc) {
+    if (!tc || tc.length > 48) return '';
+    if (DIFF_CHAT_SKIP_RE.test(tc)) return '';
+    var cl = cleanPillText(tc);
+    if (!cl || cl.length > 36) return '';
+    if (PILL_MEGA_RE.test(cl)) return DIFF_MEGA;
+    if (PILL_HELL_RE.test(cl)) return DIFF_HELL;
+    if (PILL_NIGHT_RE.test(cl)) return DIFF_NIGHT;
+    return '';
+  }
+
+  function isInsidePickerMenu(el) {
+    var p = el && el.parentElement;
+    for (var up = 0; p && p !== document.body && up < 3; up++, p = p.parentElement) {
+      var pt = p.textContent || '';
+      if (pt.length > 180) break;
+      var kinds = 0;
+      if (MEGA_WORDS_RE.test(pt)) kinds++;
+      if (HELL_WORDS_RE.test(pt)) kinds++;
+      if (NIGHT_WORDS_RE.test(pt)) kinds++;
+      if (/רגיל|\bnormal\b/i.test(pt)) kinds++;
+      if (kinds >= 2) return true;
     }
+    return false;
+  }
+
+  function isActiveButtonPill(el) {
+    var b = el.tagName === 'BUTTON' ? el : (el.closest ? el.closest('button, [role="button"]') : null);
+    if (!b) return true; // לא בתוך כפתור — תגית תצוגה רגילה
+    if (b.getAttribute('aria-pressed') === 'true' || b.getAttribute('aria-selected') === 'true' ||
+        b.getAttribute('data-active') === 'true' || b.getAttribute('data-selected') === 'true') {
+      return true;
+    }
+    return false;
+  }
+
+  // סריקת תגיות דרגת קרב מהירה ומדויקת (ללא זיהוי שגוי מצ׳אט או מתפריט בחירת דרגה)
+  function scanDifficultyNearBar(firstBar, collectDebug) {
+    var urlDiff = detectDifficultyFromUrl();
+    if (urlDiff && !collectDebug) return urlDiff;
+
+    // 1. חיפוש תגית עם מכפיל ("פי 5" / "×10" וכו׳) בסביבת סרגל החיים
+    if (firstBar) {
+      var n = firstBar;
+      for (var up = 0; n && n !== document.body && up < 10; up++, n = n.parentElement) {
+        if (n.getAttribute && n.getAttribute('data-cotkhp')) continue;
+        var tc = n.textContent || '';
+        if (tc.length > 25000) break;
+        var cleanedBlock = tc.replace(/הפרס\s+כמו\s+בגיהי?נום/gi, ' ');
+        var hit = matchDiffInText(cleanedBlock, false);
+        if (hit && !collectDebug) return hit;
+      }
+    }
+
+    // 2. סריקת תגיות/כותרות קצרות על המסך (תופס גם "☠️ מגה מוות" או "🔥 גיהנום" בלי המילה "פי")
     var appRoot = document.getElementById('root') || document.getElementById('app') || document.body;
-    if (appRoot) {
-      var rootHit = matchDiffInText(appRoot.textContent || '');
-      if (rootHit) return rootHit;
+    var bestDiff = urlDiff || '';
+    var bestScore = urlDiff ? 90 : 0;
+    if (appRoot && appRoot.querySelectorAll) {
+      var nodes = appRoot.querySelectorAll('span, div, p, small, strong, b, h1, h2, h3, button');
+      var maxScan = Math.min(nodes.length, 650);
+      for (var i = 0; i < maxScan; i++) {
+        var el = nodes[i];
+        if (!el || el.childElementCount > 3) continue;
+        if (el.closest && el.closest('[data-cotkhp]')) continue;
+        var raw = (el.textContent || '').replace(/\s+/g, ' ').trim();
+        if (raw.length < 3 || raw.length > 64) continue;
+        if (!MEGA_WORDS_RE.test(raw) && !HELL_WORDS_RE.test(raw) && !NIGHT_WORDS_RE.test(raw)) continue;
+        if (collectDebug && collectDebug.length < 18) {
+          collectDebug.push({ tag: el.tagName, text: raw, picker: isInsidePickerMenu(el) });
+        }
+        if (DIFF_CHAT_SKIP_RE.test(raw)) continue;
+        if (el.closest && el.closest('[class*="chat"], [class*="Chat"], [class*="broadcast"], [class*="Broadcast"], [class*="ticker"], [class*="Ticker"]')) continue;
+        if (isInsidePickerMenu(el)) continue;
+        if (!isActiveButtonPill(el)) continue;
+
+        var badgeHit = matchDiffInText(raw, false);
+        var pillHit = badgeHit ? '' : matchStandalonePill(raw);
+        var cand = badgeHit || pillHit;
+        if (!cand) continue;
+
+        var score = badgeHit ? 80 : 50;
+        if (cand === DIFF_MEGA) score += 15;
+        else if (cand === DIFF_HELL) score += 10;
+        else if (cand === DIFF_NIGHT) score += 5;
+
+        if (score > bestScore) {
+          bestScore = score;
+          bestDiff = cand;
+          if (score >= 95 && !collectDebug) break;
+        }
+      }
     }
-    return DIFF_NORM;
+    return bestDiff || DIFF_NORM;
   }
 
   function getBattleDifficulty(firstBar, bs, battleKey, force) {
-    var fromObj = detectDifficultyFromObj(bs) || lastBsCtxDiff;
+    lastDiffWasFresh = false;
+    var fromObj = detectDifficultyFromObj(bs) || lastBsCtxDiff || detectDifficultyFromUrl();
     if (fromObj) {
       diffCacheKey = battleKey;
       diffCacheVal = fromObj;
       diffRetryAt = 0;
+      lastDiffWasFresh = true;
       return fromObj;
     }
 
     var now = Date.now();
     if (!force && battleKey && battleKey === diffCacheKey) {
-      if (diffCacheVal !== DIFF_NORM || !diffRetryAt || now < diffRetryAt) {
+      // אם כבר זיהינו דרגה לא-רגילה, מחזירים מהקאש; אם עדיין 'רגיל', בודקים מחדש כל 450ms
+      if (diffCacheVal !== DIFF_NORM || now < diffRetryAt) {
         return diffCacheVal;
       }
-      // ניסיון חוזר בודד אחרי 1.5 שניות למקרה שהתגית נטענה באיחור קל
-      diffRetryAt = 0;
     } else {
       diffCacheKey = battleKey;
-      diffRetryAt = now + 1500;
     }
 
-    var found = firstBar ? scanDifficultyNearBar(firstBar) : DIFF_NORM;
+    lastDiffWasFresh = true;
+    var found = scanDifficultyNearBar(firstBar);
     diffCacheVal = found;
-    if (found !== DIFF_NORM) diffRetryAt = 0;
+    diffRetryAt = (found === DIFF_NORM) ? (now + 450) : 0;
     return found;
   }
 
@@ -135,7 +277,9 @@ try {
   function parseCachedBs(raw, ctxObj) {
     if (typeof raw !== 'string' || raw.length <= 2) return null;
     if (ctxObj) {
-      lastBsCtxDiff = detectDifficultyFromObj(ctxObj) || '';
+      var dbgCtx = {};
+      lastBsCtxDiff = detectDifficultyFromObj(ctxObj, dbgCtx) || '';
+      lastBsCtxDiffKeys = dbgCtx;
       if (typeof ctxObj.name === 'string' && ctxObj.name.trim()) {
         detectedCharName = ctxObj.name.trim();
       }
@@ -156,7 +300,7 @@ try {
     var t = String(s)
       .replace(/[\u200e\u200f\u00a0]/g, ' ')
       .replace(/\s*[-–—]\s*(?:קרב\s*רב|קרב\s*עדר|קרב\s*בוס|קרב|עדר|בוס|battle|boss|horde|swarm)\s*$/i, '')
-      .replace(/\s*\[(?:מגה[\s\-–—]*מוות|סיוט|גיהנום|רגיל|mega[\s\-–—]*death|nightmare|hell|normal)\]\s*$/i, '')
+      .replace(/\s*\[(?:מגה[\s\-–—]*מוות|סיוט|גיהי?נום|רגיל|mega[\s\-–—]*death|nightmare|hell|normal)\]\s*$/i, '')
       .replace(/\s+/g, ' ')
       .trim();
     return t;
@@ -229,7 +373,7 @@ try {
     return !s || s === '???' || /\.{2,}$|…$/.test(s);
   }
 
-  var BANNER_BAD_RE = /שידור|בזמן שלא היית|לא היית כאן|מלחמת טירות|מציאה נדירה|רפא הכל|גלגל יוזמה|עצור אוטומטי|המתן לתורך|ברח|שריון|קרבות|ניסיון|זהב|Level|HP Monitor|מעקב AFK|מגה[\s\-–—]*מוות\s*פי|גיהנום פי|סיוט פי|נכנס ל|יצא לקרב|שיגר על/i;
+  var BANNER_BAD_RE = /שידור|בזמן שלא היית|לא היית כאן|מלחמת טירות|מציאה נדירה|רפא הכל|גלגל יוזמה|עצור אוטומטי|המתן לתורך|ברח|שריון|קרבות|ניסיון|זהב|Level|HP Monitor|מעקב AFK|מגה[\s\-–—]*מוות\s*פי|גיהי?נום פי|סיוט פי|נכנס ל|יצא לקרב|שיגר על/i;
 
   function findEncounterNameFromBs(bs) {
     if (!bs || typeof bs !== 'object') return '';
@@ -509,10 +653,11 @@ try {
       }
     }
 
-    // כשהמוניטור כבוי או מכווץ – מדלגים לגמרי על battle_state ומזהים דרגה רק פעם אחת לקרב
+    // כשהמוניטור כבוי או מכווץ – קוראים battle_state רק אם הדרגה עדיין לא זוהתה לקרב הזה
     if (!needDetails) {
-      var lightDiff = enemies.length ? getBattleDifficulty(first, null, battleKey, false) : '';
-      return { enemies: enemies, party: party, herd: null, diff: lightDiff };
+      var lightBs = (enemies.length && (battleKey !== diffCacheKey || diffCacheVal === DIFF_NORM)) ? findBattleState(first) : lastBsObj;
+      var lightDiff = enemies.length ? getBattleDifficulty(first, lightBs, battleKey, false) : '';
+      return { enemies: enemies, party: party, herd: null, diff: lightDiff, diffFresh: lastDiffWasFresh };
     }
 
     var bs = findBattleState(first);
@@ -603,13 +748,13 @@ try {
     var fullKey = baseName + '|' + realMx;
     var diff = (enemies.length || herd) ? getBattleDifficulty(first, bs, fullKey, false) : '';
 
-    return { enemies: enemies, party: party, herd: herd, diff: diff };
+    return { enemies: enemies, party: party, herd: herd, diff: diff, diffFresh: lastDiffWasFresh };
   }
 
   // ════════════════════════════════════════════════════════════
-  //  v4.13: תיעוד ריצות מסלול האוטומט בלבד (ביטול תיעוד ריצות ידניות), תחזית רווחים לשעה בפועל והשוואה ישירה מול תוצאות ה-AFK הטובות ביותר
+  //  v4.14: תיקון מקיף לזיהוי דרגת קרב (מגה מוות/גיהנום/גיהינום/סיוט): סריקת תגיות נקייה ללא רעשי צ׳אט/תפריט בחירה, תמיכה ב-URL ושדות אובייקט, וביטול איפוס מוקדם ל'רגיל' בקרבות מהירים
   // ════════════════════════════════════════════════════════════
-  var VERSION = '4.13';
+  var VERSION = '4.14';
   var LS = 'cotkhp_';
   function lsGet(k, d) {
     try { var v = localStorage.getItem(LS + k); return v === null ? d : JSON.parse(v); } catch (e) { return d; }
@@ -1114,9 +1259,19 @@ try {
       });
     }
     var afkEl = findReportRoot();
+    var diffPills = [];
+    var bsDiffKeys = {};
+    if (bs) detectDifficultyFromObj(bs, bsDiffKeys);
+    var scannedDiff = scanDifficultyNearBar(first, diffPills);
     return JSON.stringify({
       version: VERSION,
+      url: String(window.location.href || ''),
       detectedDiff: getBattleDifficulty(first, bs, 'dump', true),
+      scannedDiff: scannedDiff,
+      lastBsCtxDiff: lastBsCtxDiff,
+      ctxDiffKeys: lastBsCtxDiffKeys,
+      bsDiffKeys: bsDiffKeys,
+      diffPills: diffPills,
       topTitle: readTopEncounterTitle(true),
       charName: detectedCharName,
       afkFound: !!afkEl,
@@ -1183,8 +1338,8 @@ try {
 
     var diff = data.diff || DIFF_NORM;
     if (battle.base === baseSig && battle.diff && battle.diff !== DIFF_NORM && diff === DIFF_NORM) {
-      downgradeMisses++;
-      if (downgradeMisses < 2) diff = battle.diff;
+      if (data.diffFresh) downgradeMisses++;
+      if (downgradeMisses < 4) diff = battle.diff;
     } else {
       downgradeMisses = 0;
     }
@@ -2106,7 +2261,7 @@ try {
     }
 
     var vicDiffHint = '';
-    if (MEGA_WORDS_RE.test(raw) || /הפרס\s+כמו\s+בגיהנום/i.test(raw)) vicDiffHint = DIFF_MEGA;
+    if (MEGA_WORDS_RE.test(raw) || /הפרס\s+כמו\s+בגיהי?נום/i.test(raw)) vicDiffHint = DIFF_MEGA;
     else if (HELL_BADGE_RE.test(raw)) vicDiffHint = DIFF_HELL;
     else if (NIGHT_BADGE_RE.test(raw)) vicDiffHint = DIFF_NIGHT;
 
@@ -2262,10 +2417,17 @@ try {
   }
 
   function resolveRoundSource(parsed) {
+    var livePageDiff = '';
+    if (!(parsed && parsed.diffHint)) {
+      var pgD = detectDifficultyFromUrl() || detectDifficultyFromObj(lastBsObj) || lastBsCtxDiff || scanDifficultyNearBar(null);
+      if (pgD && pgD !== DIFF_NORM) livePageDiff = pgD;
+    }
+    var recentBattleDiff = (battle && (Date.now() - battle.last) < 600000 && battle.diff) ? battle.diff : '';
     var diff = (parsed && parsed.diffHint) ||
-      (battle && battle.diff && battle.diff !== DIFF_NORM ? battle.diff : '') ||
+      livePageDiff ||
+      (recentBattleDiff && recentBattleDiff !== DIFF_NORM ? recentBattleDiff : '') ||
       (diffCacheVal && diffCacheVal !== DIFF_NORM ? diffCacheVal : '') ||
-      (battle && battle.diff) || DIFF_NORM;
+      recentBattleDiff || DIFF_NORM;
     if (parsed.enemyBase && goodName(parsed.enemyBase)) {
       return aliasOf(parsed.enemyBase + ' (' + diff + ')');
     }
@@ -2653,7 +2815,7 @@ try {
             var it = String(r.items[j] || '');
             if (VIC_PENALTY_RE.test(it)) {
               changed = true;
-              if (/הפרס\s+כמו\s+בגיהנום/i.test(it)) hadMegaPenalty = true;
+              if (/הפרס\s+כמו\s+בגיהי?נום/i.test(it)) hadMegaPenalty = true;
             } else {
               kept.push(it);
             }
@@ -3744,8 +3906,9 @@ try {
     var data = getHpBars(needDetails);
     var inBattle = data.enemies.length > 0 || data.party.length > 0 || !!data.herd;
     if (!inBattle) {
-      if (++empty >= 2) {
-        hideMon();
+      empty++;
+      if (empty >= 2) hideMon();
+      if (empty >= 6) {
         diffCacheKey = '';
         diffCacheVal = DIFF_NORM;
         diffRetryAt = 0;
@@ -3866,7 +4029,7 @@ try {
     var b = document.createElement('div');
     b.setAttribute('data-cotkhp', '1');
     b.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:2147483647;background:#7f1d1d;color:#fff;font:12px/1.4 sans-serif;padding:6px 10px;direction:ltr;word-break:break-all';
-    b.textContent = 'COTK HP v4.13 load error: ' + (err && err.message ? err.message : err);
+    b.textContent = 'COTK HP v4.14 load error: ' + (err && err.message ? err.message : err);
     (document.body || document.documentElement).appendChild(b);
   } catch (e2) {}
 }
