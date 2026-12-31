@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         COTK HP Monitor (Mobile)
 // @namespace    playcotk-hp-monitor
-// @version      4.23
-// @description  מוניטור חיים צף + ריצה רציפה ברקע גם במעבר לאפליקציה אחרת (Foreground Service + WakeLock + טיימר רקע) + שיקוי מעל 60 וטורנדו + אוטומט והורדת משאבים
+// @version      4.24
+// @description  מוניטור חיים צף + תיקון זיהוי כפתור השיקוי (סריקת תגית המספר בשמאל למעלה + תמיכה ב-sibling/background-image) ותיקון זיהוי טורנדו + ריצה ברקע + הורדת משאבים
 // @match        https://www.playcotk.com/*
 // @match        https://playcotk.com/*
 // @run-at       document-idle
@@ -752,9 +752,9 @@ try {
   }
 
   // ════════════════════════════════════════════════════════════
-  //  v4.23: הוספת מצב ריצה ברקע במעבר לאפליקציה אחרת (שירות רקע קדמי + שמירת טיימרים + לחיצות DOM/React ברקע) גם לאוטומט הקרבות וגם לשיקוי + טורנדו
+  //  v4.24: תיקון זיהוי שיקוי הקרב (סריקה ישירה מתגית המספר בשמאל למעלה, תמיכה בתגית אחות/pointer-events:none/background-image) + שיפור זיהוי טורנדו ללא הגבלת 600 אלמנטים + אבחון מורחב
   // ════════════════════════════════════════════════════════════
-  var VERSION = '4.23';
+  var VERSION = '4.24';
   var LS = 'cotkhp_';
   function lsGet(k, d) {
     try { var v = localStorage.getItem(LS + k); return v === null ? d : JSON.parse(v); } catch (e) { return d; }
@@ -2358,11 +2358,15 @@ try {
 
     if (!clicked || useNativeFallback || !inAppFg) {
       try {
-        var fk = getFiberKey(el);
-        var p = fk && el[fk] && (el[fk].memoizedProps || el[fk].pendingProps);
-        if (p && typeof p.onClick === 'function') {
-          p.onClick({ preventDefault: function () {}, stopPropagation: function () {}, target: el, currentTarget: el });
-          clicked = true;
+        var fEl = el;
+        for (var fu = 0; fEl && fEl !== document.body && fu < 3; fu++, fEl = fEl.parentElement) {
+          var fk = getFiberKey(fEl);
+          var p = fk && fEl[fk] && (fEl[fk].memoizedProps || fEl[fk].pendingProps);
+          if (p && typeof p.onClick === 'function') {
+            p.onClick({ preventDefault: function () {}, stopPropagation: function () {}, target: el, currentTarget: fEl });
+            clicked = true;
+            break;
+          }
         }
       } catch (e6) {}
     }
@@ -3748,17 +3752,44 @@ try {
       var bg = window.getComputedStyle(el).backgroundImage || '';
       var m = bg.match(/url\(["']?([^"')]+)["']?\)/i);
       if (m && m[1]) return normSkillImg(m[1]);
+      if (el.querySelectorAll) {
+        var subs = el.querySelectorAll('div, span');
+        for (var i = 0; i < Math.min(subs.length, 8); i++) {
+          var bg2 = window.getComputedStyle(subs[i]).backgroundImage || '';
+          var m2 = bg2.match(/url\(["']?([^"')]+)["']?\)/i);
+          if (m2 && m2[1]) return normSkillImg(m2[1]);
+        }
+      }
     } catch (e) {}
     return '';
   }
 
-  function parsePotionBadgeNum(raw) {
+  function isElementVisuallyShown(el) {
+    if (!el || !el.getBoundingClientRect) return false;
+    if (el.closest && el.closest('[data-cotkhp]')) return false;
+    var r = el.getBoundingClientRect();
+    if (r.width < 6 || r.height < 6) return false;
+    if (r.bottom <= 0 || r.top >= window.innerHeight || r.right <= 0 || r.left >= window.innerWidth) return false;
+    try {
+      var st = window.getComputedStyle(el);
+      if (st.display === 'none' || st.visibility === 'hidden') return false;
+      if (parseFloat(st.opacity || '1') < 0.15) return false;
+    } catch (e) {}
+    return true;
+  }
+
+  function parsePotionBadgeNum(raw, allowWithWords) {
     if (!raw) return -1;
     var s = String(raw).replace(/[\u200e\u200f\u00a0]/g, ' ').replace(/\s+/g, ' ').trim();
-    if (!s || s.length > 16) return -1;
+    if (!s || s.length > 26) return -1;
     if (/[:\/%\-]/.test(s)) return -1;
-    // מסיר רק תו כפל אופציונלי בתחילה/סוף ומוודא שמדובר במספר נקי בלבד (תומך בפסיקים וב-k/m)
-    var m = s.match(/^[×x]?\s*(\d[\d,]*(?:\.\d+)?)\s*([kKmM])?\s*[×x]?$/);
+    var m = s.match(/^[×x•·]?\s*(\d[\d,]*(?:\.\d+)?)\s*([kKmM])?\s*(?:s|שנ[׳']?)?\s*[×x]?$/i);
+    if (!m && allowWithWords) {
+      var allNums = s.match(/(\d[\d,]*(?:\.\d+)?)\s*([kKmM])?/g);
+      if (allNums && allNums.length === 1) {
+        m = allNums[0].match(/(\d[\d,]*(?:\.\d+)?)\s*([kKmM])?/);
+      }
+    }
     if (!m) return -1;
     var v = parseFloat(m[1].replace(/,/g, ''));
     if (isNaN(v)) return -1;
@@ -3768,22 +3799,44 @@ try {
     return Math.round(v);
   }
 
-  function isInHorizontalStrip(el) {
+  function readPotionNumNear(el) {
+    if (!el) return { val: -1, raw: '' };
+    var raw0 = (el.textContent || '').replace(/\s+/g, ' ').trim();
+    var v0 = parsePotionBadgeNum(raw0, true);
+    if (v0 >= 0) return { val: v0, raw: raw0 };
+    var p = el.parentElement;
+    for (var up = 0; p && p !== document.body && up < 2; up++, p = p.parentElement) {
+      var pr = p.getBoundingClientRect ? p.getBoundingClientRect() : null;
+      if (!pr || pr.width > 155 || pr.height > 155) break;
+      var rawP = (p.textContent || '').replace(/\s+/g, ' ').trim();
+      var vP = parsePotionBadgeNum(rawP, true);
+      if (vP >= 0) return { val: vP, raw: rawP };
+    }
+    return { val: -1, raw: raw0 };
+  }
+
+  // מזהה רק את שורת התגים הקטנים האופקית למעלה (×204 ×204 ×204...) בלי לפסול אייקון שיקוי בודד
+  function isInCoinBuffStrip(el) {
     try {
-      var p = el && el.parentElement;
-      if (!p || p === document.body) return false;
-      var ch = p.children;
-      if (!ch || ch.length < 4) return false;
-      var er = el.getBoundingClientRect();
-      var eCy = er.top + er.height / 2;
-      var sameRow = 0;
-      for (var i = 0; i < ch.length; i++) {
-        var cr = ch[i].getBoundingClientRect ? ch[i].getBoundingClientRect() : null;
-        if (!cr || cr.width < 12 || cr.height < 12) continue;
-        if (Math.abs((cr.top + cr.height / 2) - eCy) <= 14) sameRow++;
+      var cur = el;
+      for (var up = 0; cur && cur !== document.body && up < 3; up++, cur = cur.parentElement) {
+        var p = cur.parentElement;
+        if (!p || p === document.body) break;
+        var ch = p.children;
+        if (!ch || ch.length < 4) continue;
+        var er = cur.getBoundingClientRect();
+        if (er.width > 82 || er.height > 82) continue;
+        var eCy = er.top + er.height / 2;
+        var sameSmall = 0;
+        for (var i = 0; i < ch.length; i++) {
+          var cr = ch[i].getBoundingClientRect ? ch[i].getBoundingClientRect() : null;
+          if (!cr || cr.width < 14 || cr.height < 14 || cr.width > 82 || cr.height > 82) continue;
+          if (Math.abs((cr.top + cr.height / 2) - eCy) <= 14) sameSmall++;
+        }
+        if (sameSmall >= 4) return true;
       }
-      return sameRow >= 4;
-    } catch (e) { return false; }
+    } catch (e) {}
+    return false;
   }
 
   function fiberHasPotionHint(el) {
@@ -3804,23 +3857,34 @@ try {
     return false;
   }
 
+  // מטפס מתגית המספר (או מהתמונה) אל האלמנט הלחיץ של כפתור השיקוי, גם אם התגית היא אחות עם pointer-events:none
   function promoteToPotionBtn(el) {
     var cur = el;
     var best = null;
     for (var up = 0; cur && cur !== document.body && up < 5; up++, cur = cur.parentElement) {
       if (cur.getAttribute && cur.getAttribute('data-cotkhp')) return null;
       var r = cur.getBoundingClientRect ? cur.getBoundingClientRect() : null;
-      if (!r || r.width < 28 || r.height < 28) continue;
-      if (r.width > 125 || r.height > 125) break;
-      if (!isVisibleClickable(cur)) continue;
+      if (!r || r.width < 12 || r.height < 12) continue;
+      if (r.width > 145 || r.height > 145) break;
       var tag = cur.tagName;
-      if (tag === 'BUTTON' || tag === 'A' || cur.getAttribute('role') === 'button' || hasReactClick(cur)) {
+      if ((tag === 'BUTTON' || tag === 'A' || cur.getAttribute('role') === 'button' || hasReactClick(cur)) && isVisibleClickable(cur)) {
         return cur;
       }
-      try {
-        if (window.getComputedStyle(cur).cursor === 'pointer') best = cur;
-      } catch (e) {}
-      if (!best && r.width >= 40 && r.height >= 40) best = cur;
+      if (cur.querySelector && r.width >= 30 && r.height >= 30) {
+        var innerBtn = cur.querySelector('button, [role="button"], a');
+        if (innerBtn && isVisibleClickable(innerBtn)) {
+          var ibr = innerBtn.getBoundingClientRect();
+          if (ibr.width >= 28 && ibr.height >= 28 && ibr.width <= 140 && ibr.height <= 140) {
+            return innerBtn;
+          }
+        }
+      }
+      if (isVisibleClickable(cur) && r.width >= 30 && r.height >= 30) {
+        try {
+          if (window.getComputedStyle(cur).cursor === 'pointer') best = cur;
+        } catch (e) {}
+        if (!best && r.width >= 38 && r.height >= 38) best = cur;
+      }
     }
     return best || (isVisibleClickable(el) ? el : null);
   }
@@ -3833,13 +3897,13 @@ try {
     }
     var r = btn.getBoundingClientRect();
     lockedPotionEl = btn;
-    var im = extractSkillBtnImg(btn);
+    var im = extractSkillBtnImg(btn) || extractSkillBtnImg(btn.parentElement);
     if (im) skillCfg.potImg = im;
     skillCfg.potX = window.innerWidth > 0 ? Math.round(((r.left + r.width / 2) / window.innerWidth) * 1000) / 1000 : 0;
     skillCfg.potY = window.innerHeight > 0 ? Math.round(((r.top + r.height / 2) / window.innerHeight) * 1000) / 1000 : 0;
     lsSet('skillcfg', skillCfg);
-    var v = parsePotionBadgeNum(btn.textContent || '');
-    toast('כפתור השיקוי ננעל' + (v >= 0 ? (' (כרגע: ' + v.toLocaleString() + ')') : '') + ' \u2705', 2600);
+    var rd = readPotionNumNear(btn);
+    toast('כפתור השיקוי ננעל' + (rd.val >= 0 ? (' (כרגע: ' + rd.val.toLocaleString() + ')') : '') + ' \u2705', 2600);
     if (autoOpen) renderAuto();
   }
 
@@ -3850,12 +3914,12 @@ try {
     // 1. בדיקה מהירה של כפתור שננעל ידנית או נמצא קודם
     if (lockedPotionEl) {
       try {
-        if (document.body && document.body.contains(lockedPotionEl) && isVisibleClickable(lockedPotionEl)) {
+        if (document.body && document.body.contains(lockedPotionEl) && isElementVisuallyShown(lockedPotionEl)) {
           var lr = lockedPotionEl.getBoundingClientRect();
-          if (lr.width >= 30 && lr.width <= 125 && lr.height >= 30 && lr.height <= 125) {
-            var lv = parsePotionBadgeNum(lockedPotionEl.textContent || '');
-            if (lv >= 0) {
-              return { el: lockedPotionEl, val: lv, raw: (lockedPotionEl.textContent || '').trim(), tier: 'locked', x: Math.round(lr.left + lr.width / 2), y: Math.round(lr.top + lr.height / 2) };
+          if (lr.width >= 26 && lr.width <= 145 && lr.height >= 26 && lr.height <= 145) {
+            var lrd = readPotionNumNear(lockedPotionEl);
+            if (lrd.val >= 0) {
+              return { el: lockedPotionEl, val: lrd.val, raw: lrd.raw, tier: 'locked', clickable: isVisibleClickable(lockedPotionEl), x: Math.round(lr.left + lr.width / 2), y: Math.round(lr.top + lr.height / 2) };
             }
           }
         }
@@ -3865,74 +3929,110 @@ try {
 
     var root = document.body;
     if (!root || !root.querySelectorAll) return null;
-    var seen = [];
-    var candidates = [];
-
-    function pushCand(el) {
-      if (!el || seen.indexOf(el) !== -1) return;
-      if (!isVisibleClickable(el)) return;
-      seen.push(el);
-      candidates.push(el);
-    }
-
-    var primary = root.querySelectorAll('button, [role="button"], a');
-    for (var i = 0; i < primary.length; i++) pushCand(primary[i]);
-
-    // סריקה משלימה לכפתור שיקוי המצויר כ-div עם תמונה באזור השמאלי-עליון של זירת הקרב
-    var imgs = root.querySelectorAll('img');
-    for (var j = 0; j < imgs.length; j++) {
-      var im = imgs[j];
-      if (!im || (im.closest && im.closest('[data-cotkhp]'))) continue;
-      var ir = im.getBoundingClientRect ? im.getBoundingClientRect() : null;
-      if (!ir || ir.width < 22 || ir.height < 22 || ir.width > 120 || ir.height > 120) continue;
-      var icx = ir.left + ir.width / 2;
-      var icy = ir.top + ir.height / 2;
-      if (icx > vw * 0.36 || icy < vh * 0.18 || icy > vh * 0.46) continue;
-      pushCand(promoteToPotionBtn(im));
-    }
-
     var best = null;
     var bestScore = 0;
-    for (var k = 0; k < candidates.length; k++) {
-      var el = candidates[k];
-      var r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
-      if (!r || r.width < 34 || r.height < 34 || r.width > 120 || r.height > 120) continue;
-      var ratio = r.width / r.height;
-      if (ratio < 0.65 || ratio > 1.55) continue;
+    var seenEl = [];
+
+    function considerCandidate(clickEl, val, raw, tierTag) {
+      if (!clickEl || val < 0) return;
+      if (seenEl.indexOf(clickEl) !== -1) return;
+      seenEl.push(clickEl);
+      var r = clickEl.getBoundingClientRect ? clickEl.getBoundingClientRect() : null;
+      if (!r || r.width < 24 || r.height < 24 || r.width > 145 || r.height > 145) return;
       var cx = r.left + r.width / 2;
       var cy = r.top + r.height / 2;
-      // העיגול הירוק: צד שמאל של המסך, מתחת לשורת הדמויות/המטבעות ומעל השעון
-      if (cx > vw * 0.36 || cy < vh * 0.21 || cy > vh * 0.45) continue;
-      if (isInHorizontalStrip(el)) continue;
+      // אזור כפתור השיקוי בשמאל-למעלה של זירת הקרב (מתחת לשורת ×204 ומעל השעון)
+      if (cx > vw * 0.40 || cy < vh * 0.22 || cy > vh * 0.46) return;
+      if (isInCoinBuffStrip(clickEl)) return;
 
-      var raw = (el.textContent || '').replace(/\s+/g, ' ').trim();
-      var val = parsePotionBadgeNum(raw);
-      if (val < 0) continue;
-      // התעלמות משורת תגים קטנים עם × (כמו ×204)
-      if (/^[×x•]/.test(raw) && r.width < 46) continue;
-
-      var sc = 40;
-      var imgUrl = extractSkillBtnImg(el);
+      var sc = 45;
+      if (/^[×x•·]/.test(raw)) sc -= 35;
+      var imgUrl = extractSkillBtnImg(clickEl) || (clickEl.parentElement && clickEl.parentElement.getBoundingClientRect && clickEl.parentElement.getBoundingClientRect().width <= 155 ? extractSkillBtnImg(clickEl.parentElement) : '');
       if (imgUrl) sc += 25;
-      if (skillCfg.potImg && imgUrl && imgUrl === skillCfg.potImg) sc += 55;
+      if (clickEl.querySelector && clickEl.querySelector('svg')) sc += 15;
+      if (skillCfg.potImg && imgUrl && imgUrl === skillCfg.potImg) sc += 60;
       if (skillCfg.potX > 0 && skillCfg.potY > 0) {
         var dist = Math.abs(cx / vw - skillCfg.potX) + Math.abs(cy / vh - skillCfg.potY);
-        if (dist < 0.08) sc += 45;
+        if (dist < 0.09) sc += 55;
       }
-      var meta = imgUrl + ' ' + (el.title || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.className || '');
-      if (POTION_KW_RE.test(meta) || fiberHasPotionHint(el)) sc += 35;
-      if (r.width >= 44 && r.height >= 44 && r.width <= 96 && r.height <= 96) sc += 15;
-      if (cy >= vh * 0.255 && cy <= vh * 0.38) sc += 12;
-      if (el.tagName === 'BUTTON' || el.getAttribute('role') === 'button' || hasReactClick(el)) sc += 15;
+      var meta = imgUrl + ' ' + (clickEl.title || '') + ' ' + (clickEl.getAttribute('aria-label') || '') + ' ' + (clickEl.className || '');
+      if (POTION_KW_RE.test(meta) || fiberHasPotionHint(clickEl)) sc += 35;
+      if (r.width >= 38 && r.height >= 38 && r.width <= 115 && r.height <= 115) sc += 16;
+      if (cx <= vw * 0.25) sc += 18;
+      if (cy >= vh * 0.255 && cy <= vh * 0.39) sc += 18;
+      if (clickEl.tagName === 'BUTTON' || clickEl.getAttribute('role') === 'button' || hasReactClick(clickEl)) sc += 18;
 
       if (sc > bestScore) {
         bestScore = sc;
-        best = { el: el, val: val, raw: raw, tier: 'auto', score: sc, x: Math.round(cx), y: Math.round(cy), img: imgUrl.slice(-50) };
+        best = {
+          el: clickEl,
+          val: val,
+          raw: raw,
+          tier: tierTag,
+          score: sc,
+          clickable: isVisibleClickable(clickEl),
+          x: Math.round(cx),
+          y: Math.round(cy),
+          img: imgUrl.slice(-50)
+        };
+      }
+    }
+
+    // שכבה א׳ (הכי אמינה): חיפוש ישיר מתגית המספר עצמה (864 / 27) בצד שמאל של זירת הקרב
+    var numNodes = root.querySelectorAll('span, div, p, b, strong, small, button');
+    for (var ni = 0; ni < numNodes.length; ni++) {
+      var nd = numNodes[ni];
+      if (!nd || nd.childElementCount > 2) continue;
+      if (nd.closest && nd.closest('[data-cotkhp]')) continue;
+      var rawN = nd.textContent;
+      if (!rawN || rawN.length > 18) continue;
+      var trimmed = rawN.replace(/\s+/g, ' ').trim();
+      if (!trimmed || !/\d/.test(trimmed) || /[:\/%\-]/.test(trimmed)) continue;
+      var vN = parsePotionBadgeNum(trimmed, false);
+      if (vN < 0) continue;
+      if (!isElementVisuallyShown(nd)) continue;
+      var nr = nd.getBoundingClientRect();
+      var ncx = nr.left + nr.width / 2;
+      var ncy = nr.top + nr.height / 2;
+      if (ncx > vw * 0.38 || ncy < vh * 0.23 || ncy > vh * 0.46) continue;
+      if (isInCoinBuffStrip(nd)) continue;
+
+      var targetBtn = promoteToPotionBtn(nd) || nd.parentElement || nd;
+      considerCandidate(targetBtn, vN, trimmed, 'badge');
+    }
+
+    // שכבה ב׳: סריקת כפתורים ותמונות בשמאל-למעלה (כולל קריאת מספר מאלמנט עוטף צמוד)
+    var primary = root.querySelectorAll('button, [role="button"], a');
+    for (var i = 0; i < primary.length; i++) {
+      var b = primary[i];
+      if (!isElementVisuallyShown(b)) continue;
+      var br = b.getBoundingClientRect();
+      if (br.left + br.width / 2 > vw * 0.40 || br.top + br.height / 2 < vh * 0.22 || br.top + br.height / 2 > vh * 0.46) continue;
+      var rdB = readPotionNumNear(b);
+      if (rdB.val >= 0) considerCandidate(b, rdB.val, rdB.raw, 'btn');
+    }
+
+    var imgs = root.querySelectorAll('img');
+    for (var j = 0; j < imgs.length; j++) {
+      var im = imgs[j];
+      if (!im || !isElementVisuallyShown(im)) continue;
+      var ir = im.getBoundingClientRect();
+      if (ir.width < 20 || ir.height < 20 || ir.width > 130 || ir.height > 130) continue;
+      if (ir.left + ir.width / 2 > vw * 0.38 || ir.top + ir.height / 2 < vh * 0.22 || ir.top + ir.height / 2 > vh * 0.46) continue;
+      var pEl = promoteToPotionBtn(im);
+      if (pEl) {
+        var rdI = readPotionNumNear(pEl);
+        if (rdI.val >= 0) considerCandidate(pEl, rdI.val, rdI.raw, 'img');
       }
     }
 
     if (best) lockedPotionEl = best.el;
     return best;
+  }
+
+  function isTornadoBtnText(t) {
+    if (!t || t.length > 26) return false;
+    return /^(?:טורנדו|tornado)(?:\s|$)|(?:^|\s)(?:טורנדו|tornado)(?:\s|$)/i.test(t);
   }
 
   function findTornadoBtn() {
@@ -3945,46 +4045,76 @@ try {
       var b = primary[i];
       if (!isVisibleClickable(b)) continue;
       var r = b.getBoundingClientRect();
-      if (r.top < vh * 0.55) continue;
+      if (r.top < vh * 0.50 || r.height > 110) continue;
       var t = normBtnTxt(b);
-      if (/^(?:טורנדו|tornado)$/i.test(t)) return b;
+      if (isTornadoBtnText(t)) return b;
     }
 
-    // גיבוי אם הכפתור הוא div/span לחיץ בחלק התחתון של המסך
-    var nodes = root.querySelectorAll('div, span');
-    var stopAt = Math.max(0, nodes.length - 600);
-    for (var j = nodes.length - 1; j >= stopAt; j--) {
+    // גיבוי מלא לכל div/span (סינון טקסט מהיר לפני getBoundingClientRect – ללא הגבלת 600 אלמנטים)
+    var nodes = root.querySelectorAll('div, span, p');
+    for (var j = nodes.length - 1; j >= 0; j--) {
       var nd = nodes[j];
       if (!nd || nd.childElementCount > 4) continue;
+      var raw = nd.textContent;
+      if (!raw || raw.length > 34) continue;
+      if (raw.indexOf('טורנדו') === -1 && !/tornado/i.test(raw)) continue;
       if (nd.closest && nd.closest('[data-cotkhp]')) continue;
-      var raw = nd.textContent || '';
-      if (!raw || raw.length > 26) continue;
       var t2 = normBtnTxt(nd);
-      if (/^(?:טורנדו|tornado)$/i.test(t2)) {
-        var promoted = promoteToClickable(nd);
-        if (promoted) {
-          var pr = promoted.getBoundingClientRect();
-          if (pr.top >= vh * 0.55) return promoted;
-        }
+      if (!isTornadoBtnText(t2)) continue;
+      var promoted = promoteToClickable(nd);
+      if (promoted) {
+        var pr = promoted.getBoundingClientRect();
+        if (pr.top >= vh * 0.50 && pr.height <= 110) return promoted;
       }
     }
     return null;
   }
 
   function dumpSkillDebug() {
+    var vw = window.innerWidth || 1;
+    var vh = window.innerHeight || 1;
     var pot = findBattlePotionBtn();
     var torn = findTornadoBtn();
     var tr = torn ? torn.getBoundingClientRect() : null;
+
+    // איסוף אבחון של כל מספרי השמאל-למעלה וכפתורי התחתית לדיבוג מהיר
+    var leftNums = [];
+    var allNodes = document.body ? document.body.querySelectorAll('span, div, p, b, strong, button') : [];
+    for (var i = 0; i < allNodes.length && leftNums.length < 12; i++) {
+      var nd = allNodes[i];
+      if (!nd || nd.childElementCount > 2) continue;
+      if (nd.closest && nd.closest('[data-cotkhp]')) continue;
+      var raw = (nd.textContent || '').replace(/\s+/g, ' ').trim();
+      if (!raw || raw.length > 16 || !/\d/.test(raw)) continue;
+      var r = nd.getBoundingClientRect ? nd.getBoundingClientRect() : null;
+      if (!r || r.width < 6 || r.height < 6) continue;
+      if (r.left + r.width / 2 <= vw * 0.40 && r.top + r.height / 2 >= vh * 0.20 && r.top + r.height / 2 <= vh * 0.48) {
+        leftNums.push({ tag: nd.tagName, raw: raw, x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2), w: Math.round(r.width), h: Math.round(r.height), strip: isInCoinBuffStrip(nd) });
+      }
+    }
+    var bottomBtns = [];
+    var pBtns = document.body ? document.body.querySelectorAll('button, [role="button"], a') : [];
+    for (var j = 0; j < pBtns.length && bottomBtns.length < 10; j++) {
+      var pb = pBtns[j];
+      if (pb.closest && pb.closest('[data-cotkhp]')) continue;
+      var pr = pb.getBoundingClientRect ? pb.getBoundingClientRect() : null;
+      if (!pr || pr.top < vh * 0.55 || pr.width < 20) continue;
+      bottomBtns.push({ tag: pb.tagName, txt: normBtnTxt(pb).slice(0, 24), x: Math.round(pr.left + pr.width / 2), y: Math.round(pr.top + pr.height / 2) });
+    }
+
     return JSON.stringify({
       version: VERSION,
+      hasBgRunBridge: hasBgRunBridge,
       skillRun: skillRun,
       skillCfg: skillCfg,
       skillStatus: skillStatus,
       skillPotClicks: skillPotClicks,
       skillTornClicks: skillTornClicks,
       lowResActive: isLowResActive(),
-      potion: pot ? { val: pot.val, raw: pot.raw, tier: pot.tier, score: pot.score || 0, x: pot.x, y: pot.y, img: pot.img || '' } : null,
-      tornado: torn ? { tag: torn.tagName, txt: normBtnTxt(torn), x: Math.round(tr.left + tr.width / 2), y: Math.round(tr.top + tr.height / 2), rc: hasReactClick(torn) } : null
+      potion: pot ? { val: pot.val, raw: pot.raw, tier: pot.tier, score: pot.score || 0, clickable: pot.clickable, x: pot.x, y: pot.y, img: pot.img || '' } : null,
+      tornado: torn ? { tag: torn.tagName, txt: normBtnTxt(torn), x: Math.round(tr.left + tr.width / 2), y: Math.round(tr.top + tr.height / 2), rc: hasReactClick(torn) } : null,
+      leftNums: leftNums,
+      bottomBtns: bottomBtns
     }, null, 1);
   }
 
@@ -4733,7 +4863,7 @@ try {
     var b = document.createElement('div');
     b.setAttribute('data-cotkhp', '1');
     b.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:2147483647;background:#7f1d1d;color:#fff;font:12px/1.4 sans-serif;padding:6px 10px;direction:ltr;word-break:break-all';
-    b.textContent = 'COTK HP v4.23 load error: ' + (err && err.message ? err.message : err);
+    b.textContent = 'COTK HP v4.24 load error: ' + (err && err.message ? err.message : err);
     (document.body || document.documentElement).appendChild(b);
   } catch (e2) {}
 }
