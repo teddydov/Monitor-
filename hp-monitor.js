@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         COTK HP Monitor (Mobile)
 // @namespace    playcotk-hp-monitor
-// @version      4.19
-// @description  מוניטור חיים צף + תיקון בחירת 'מקסימום ×50' בשיקוי ההתעלות (מניעת דריסת כפתורים ע״י div עוטף, גיבוי סליידר אוטומטי ומניעת שתייה של ×1 בטעות)
+// @version      4.23
+// @description  מוניטור חיים צף + ריצה רציפה ברקע גם במעבר לאפליקציה אחרת (Foreground Service + WakeLock + טיימר רקע) + שיקוי מעל 60 וטורנדו + אוטומט והורדת משאבים
 // @match        https://www.playcotk.com/*
 // @match        https://playcotk.com/*
 // @run-at       document-idle
@@ -752,9 +752,9 @@ try {
   }
 
   // ════════════════════════════════════════════════════════════
-  //  v4.19: תיקון בחירת 'מקסימום ×50' בשיקוי ההתעלות: חסימת div עוטף מדריסת כפתורי המודאל, התאמה מדויקת לכפתור מקסימום, גיבוי הזזת סליידר ל-50 ומניעת שתיית ×1 אם לא נבחר מקסימום
+  //  v4.23: הוספת מצב ריצה ברקע במעבר לאפליקציה אחרת (שירות רקע קדמי + שמירת טיימרים + לחיצות DOM/React ברקע) גם לאוטומט הקרבות וגם לשיקוי + טורנדו
   // ════════════════════════════════════════════════════════════
-  var VERSION = '4.19';
+  var VERSION = '4.23';
   var LS = 'cotkhp_';
   function lsGet(k, d) {
     try { var v = localStorage.getItem(LS + k); return v === null ? d : JSON.parse(v); } catch (e) { return d; }
@@ -770,6 +770,9 @@ try {
     localStorage.removeItem(LS + 'netlog');
     localStorage.removeItem(LS + 'netver');
     localStorage.removeItem(LS + 'elixir_imgs');
+    localStorage.removeItem(LS + 'elixir_hero_v18');
+    localStorage.removeItem(LS + 'elixir_tile_v18');
+    localStorage.removeItem(LS + 'elixircfg');
   } catch (e) {}
 
   var enabled = lsGet('enabled', true);
@@ -948,7 +951,9 @@ try {
     '#cotkhp-tbl .cx-f{margin-top:8px}',
     '#cotkhp-toast{position:fixed;left:50%;bottom:76px;transform:translateX(-50%);max-width:92%;z-index:100002;',
     'background:rgba(10,8,5,.95);border:1px solid rgba(212,175,55,.6);border-radius:8px;padding:8px 12px;',
-    'font:12px system-ui,sans-serif;color:#e8dcc8;direction:rtl;text-align:center;pointer-events:none;display:none}'
+    'font:12px system-ui,sans-serif;color:#e8dcc8;direction:rtl;text-align:center;pointer-events:none;display:none}',
+    'html.cotkhp-cool *:not([data-cotkhp]):not([data-cotkhp] *){animation-duration:.001ms!important;animation-iteration-count:1!important;',
+    'transition-duration:.001ms!important;backdrop-filter:none!important;-webkit-backdrop-filter:none!important;filter:none!important;box-shadow:none!important;text-shadow:none!important}'
   ].join('');
   document.head.appendChild(styleEl);
 
@@ -1080,9 +1085,18 @@ try {
   // ── הכפתורים הצפים (כולל כפתור מזעור/פתיחה מהירה לכפתור קומפקטי אחד) ──
   var hasAccBridge = !!(window.CotkAccounts && typeof window.CotkAccounts.getState === 'function');
   var hasKeepAliveBridge = !!(window.CotkAccounts && typeof window.CotkAccounts.isActiveProfile === 'function');
+  var hasBgRunBridge = !!(window.CotkAccounts && typeof window.CotkAccounts.setBackgroundRun === 'function');
   function isProfileForeground() {
     if (!hasKeepAliveBridge) return true;
     try { return !!window.CotkAccounts.isActiveProfile(); } catch (e) { return true; }
+  }
+  function isAppForeground() {
+    try {
+      if (window.CotkAccounts && typeof window.CotkAccounts.isAppForeground === 'function') {
+        return !!window.CotkAccounts.isAppForeground();
+      }
+    } catch (e) {}
+    return !document.hidden;
   }
   var dockMin = !!lsGet('dockmin', false);
   var dock = document.createElement('div');
@@ -1147,9 +1161,10 @@ try {
     } else if (a === 'acc') {
       toggleAcc();
     } else if (a === 'auto') {
-      if (autoRun) stopAuto('נעצר על ידך');
-      else if (elixirRun) stopElixir('נעצר על ידך');
-      else toggleAuto();
+      if (autoRun || skillRun) {
+        if (autoRun) stopAuto('נעצר על ידך');
+        if (skillRun) stopSkill('נעצר על ידך');
+      } else toggleAuto();
     } else if (a === 'ref') {
       toast('מרענן דף...', 1500);
       setTimeout(function () { window.location.reload(); }, 150);
@@ -1169,31 +1184,6 @@ try {
   // ── מתן עדיפות מוחלטת ללחיצות המשתמש (מתעלם מלחיצות אוטומטיות – גם DOM וגם native tap) ──
   var lastTouch = Date.now();
   var ignoreTouchUntil = 0;
-  var lastTileImgUrl = '';
-  var lastTileImgAt = 0;
-  var lastTileEl = null;
-  function extractElemImgUrl(el) {
-    if (!el || el === document.body) return '';
-    try {
-      if (el.tagName === 'IMG' && el.src) return el.src;
-      var cur = el;
-      for (var up = 0; cur && cur !== document.body && up < 4; up++, cur = cur.parentElement) {
-        if (cur.getAttribute && cur.getAttribute('data-cotkhp')) return '';
-        var r = cur.getBoundingClientRect ? cur.getBoundingClientRect() : null;
-        if (r && r.width > 160 && r.height > 160) break;
-        if (cur.querySelector) {
-          var im = cur.querySelector('img');
-          if (im && im.src) return im.src;
-        }
-        try {
-          var bg = window.getComputedStyle(cur).backgroundImage || '';
-          var m = bg.match(/url\(["']?([^"')]+)["']?\)/i);
-          if (m && m[1]) return m[1];
-        } catch (e1) {}
-      }
-    } catch (e2) {}
-    return '';
-  }
   function onTouch(e) {
     if (e && e.isTrusted === false) return;
     if (Date.now() < ignoreTouchUntil) return;
@@ -1202,19 +1192,9 @@ try {
     var t = e && e.target;
     if (t && !(t.closest && t.closest('[data-cotkhp]'))) {
       if (ghostShield && (now - ghostShield.at) > 60) ghostShield = null;
-      var imgU = extractElemImgUrl(t);
-      if (imgU) {
-        var candTile = promoteToInventoryTile(t);
-        if (candTile) {
-          var cr = candTile.getBoundingClientRect ? candTile.getBoundingClientRect() : null;
-          var cTxt = normBtnTxt(candTile);
-          if (cr && cr.width >= 38 && cr.height >= 38 && cr.width <= 155 && cr.height <= 155 &&
-              !/שתה|לשתות|סגור|מקסימום|כן|לא עכשיו/.test(cTxt)) {
-            lastTileImgUrl = imgU;
-            lastTileImgAt = now;
-            lastTileEl = candTile;
-          }
-        }
+      if (skillPickMode) {
+        skillPickMode = false;
+        captureManualPotionTarget(t);
       }
     }
   }
@@ -1675,13 +1655,13 @@ try {
 
   var tmAfk = 0, destroyed = false;
   function scheduleAfk(ms, immediate) {
-    if (destroyed) return;
+    if (destroyed || isLowResActive()) return;
     clearTimeout(tmAfk);
     tmAfk = setTimeout(function () { runAfkCheck(!!immediate); }, ms);
   }
   function runAfkCheck(immediate) {
     tmAfk = 0;
-    if (destroyed || document.hidden) return;
+    if (destroyed || document.hidden || isLowResActive()) return;
     // בזמן לחיצות פעילות – דוחים מעט רק כשאין הודעת AFK שממתינה לשמירה
     if (!immediate && !activeReportEl && Date.now() - lastTouch < 1200) {
       scheduleAfk(1300, false);
@@ -1816,7 +1796,7 @@ try {
           accEl.style.display = 'none';
           toast('פותח משתמש חדש: ' + name + '...', 3000);
           if (autoRun && !hasKeepAliveBridge) stopAuto('החלפת משתמש');
-          if (elixirRun && !hasKeepAliveBridge) stopElixir('החלפת משתמש');
+          if (skillRun && !hasKeepAliveBridge) stopSkill('החלפת משתמש');
           window.CotkAccounts.addAccount(name);
         }
       });
@@ -1850,7 +1830,7 @@ try {
         var st3 = getAccState();
         var deletingActive = !!(st3 && st3.activeId === v);
         if (deletingActive && autoRun) stopAuto('מחיקת משתמש');
-        if (deletingActive && elixirRun) stopElixir('מחיקת משתמש');
+        if (deletingActive && skillRun) stopSkill('מחיקת משתמש');
         window.CotkAccounts.deleteAccount(v);
         if (deletingActive) {
           accOpen = false;
@@ -1888,7 +1868,7 @@ try {
       if (!hasKeepAliveBridge) {
         toast('עובר אל ' + (targetName || 'המשתמש') + '...', 3000);
         if (autoRun) stopAuto('החלפת משתמש');
-        if (elixirRun) stopElixir('החלפת משתמש');
+        if (skillRun) stopSkill('החלפת משתמש');
       }
       window.CotkAccounts.switchAccount(v);
     }
@@ -1912,39 +1892,101 @@ try {
   var autoOpen = false;
   var autoRun = false;
   var autoTm = 0;
-  var autoTab = lsGet('autotab', 'ctrl'); // ctrl | elixir | log
-  if (['ctrl', 'elixir', 'log'].indexOf(autoTab) === -1) autoTab = 'ctrl';
-  var elixirRun = false;
-  var elixirTm = 0;
-  var elixirCfg = lsGet('elixircfg', { stepMs: 450, limit: 0 });
-  if (!elixirCfg || typeof elixirCfg !== 'object') elixirCfg = { stepMs: 450, limit: 0 };
-  if ([250, 450, 800].indexOf(elixirCfg.stepMs) === -1) elixirCfg.stepMs = 450;
-  if (typeof elixirCfg.limit !== 'number' || elixirCfg.limit < 0) elixirCfg.limit = 0;
-  var elixirHeroImg = lsGet('elixir_hero_v18', '') || '';
-  var elixirTileImg = lsGet('elixir_tile_v18', '') || '';
-  var elixirStatus = 'כבוי';
-  var elixirCycles = 0;
-  var elixirDrunk = 0;
-  var elixirBagRem = -1;
-  var elixirPhase = 'idle';
-  var elixirPhaseAt = 0;
-  var elixirTapTries = 0;
-  var elixirMaxTries = 0;
-  var elixirLastBatch = 50;
-  var elixirMissingCnt = 0;
-  var elixirWrongModalAt = 0;
+  var autoTab = lsGet('autotab', 'ctrl'); // ctrl | skills | log
+  if (['ctrl', 'skills', 'log'].indexOf(autoTab) === -1) autoTab = 'ctrl';
+  var skillRun = false;
+  var skillTm = 0;
+  var skillPickMode = false;
+  var skillCfg = lsGet('skillcfg', { potion: true, tornado: true, lowRes: true, potImg: '', potX: 0, potY: 0 });
+  if (!skillCfg || typeof skillCfg !== 'object') skillCfg = { potion: true, tornado: true, lowRes: true, potImg: '', potX: 0, potY: 0 };
+  if (typeof skillCfg.potion !== 'boolean') skillCfg.potion = true;
+  if (typeof skillCfg.tornado !== 'boolean') skillCfg.tornado = true;
+  if (typeof skillCfg.lowRes !== 'boolean') skillCfg.lowRes = true;
+  if (typeof skillCfg.potImg !== 'string') skillCfg.potImg = '';
+  if (typeof skillCfg.potX !== 'number') skillCfg.potX = 0;
+  if (typeof skillCfg.potY !== 'number') skillCfg.potY = 0;
+  var skillStatus = 'כבוי';
+  var skillPotClicks = 0;
+  var skillTornClicks = 0;
+  var lastSkillPotTapAt = 0;
+  var skillPotTries = 0;
+  var lastSkillTornTapAt = 0;
+  var skillTornTries = 0;
+  var sawTornadoGone = true;
+  var lockedPotionEl = null;
   var autoLogFilter = lsGet('autologf', 'all'); // all | session | gear
   if (['all', 'session', 'gear'].indexOf(autoLogFilter) === -1) autoLogFilter = 'all';
   var autoLogView = lsGet('autologv', 'grp'); // grp | list
   var autoLogSort = lsGet('autologs', 'xp'); // xp | gold | dur
   var openRoundGrp = null;
-  var autoCfg = lsGet('autocfg', { mult: 1, waitMs: 1500, limit: 0, keepAwake: true, dimSec: 30 });
-  if (!autoCfg || typeof autoCfg !== 'object') autoCfg = { mult: 1, waitMs: 1500, limit: 0, keepAwake: true, dimSec: 30 };
+  var autoCfg = lsGet('autocfg', { mult: 1, waitMs: 1500, limit: 0, keepAwake: true, dimSec: 30, lowRes: true, bgRun: true });
+  if (!autoCfg || typeof autoCfg !== 'object') autoCfg = { mult: 1, waitMs: 1500, limit: 0, keepAwake: true, dimSec: 30, lowRes: true, bgRun: true };
   if ([1, 5, 60].indexOf(autoCfg.mult) === -1) autoCfg.mult = 1;
   if (typeof autoCfg.waitMs !== 'number' || autoCfg.waitMs < 500) autoCfg.waitMs = 1500;
   if (typeof autoCfg.limit !== 'number' || autoCfg.limit < 0) autoCfg.limit = 0;
   if (typeof autoCfg.keepAwake !== 'boolean') autoCfg.keepAwake = true;
   if ([0, 15, 30, 60].indexOf(autoCfg.dimSec) === -1) autoCfg.dimSec = 30;
+  if (typeof autoCfg.lowRes !== 'boolean') autoCfg.lowRes = true;
+  if (typeof autoCfg.bgRun !== 'boolean') autoCfg.bgRun = true;
+  var bgBridgeOn = false;
+  var lastBgStatusPushAt = 0;
+  var lastAutoStepAt = 0;
+  var lastSkillStepAt = 0;
+
+  function isBgRunAllowed() {
+    return !!(autoCfg && autoCfg.bgRun);
+  }
+  function syncBackgroundBridge(force) {
+    var need = !destroyed && isBgRunAllowed() && (autoRun || skillRun);
+    if (!hasBgRunBridge) { bgBridgeOn = false; return; }
+    var now = Date.now();
+    var st = need ? getBlackoutStatusText() : '';
+    try {
+      if (need !== bgBridgeOn || force) {
+        bgBridgeOn = need;
+        lastBgStatusPushAt = now;
+        window.CotkAccounts.setBackgroundRun(need, st);
+      } else if (need && (now - lastBgStatusPushAt) >= 8000) {
+        lastBgStatusPushAt = now;
+        if (typeof window.CotkAccounts.updateBackgroundStatus === 'function') {
+          window.CotkAccounts.updateBackgroundStatus(st);
+        }
+      }
+    } catch (e) {}
+  }
+  var lastBadgeTxt = '';
+  var lastRareScanAt = 0;
+  var battleMetaCapturedForCycle = -1;
+
+  function isLowResActive() {
+    return !!((autoRun && autoCfg && autoCfg.lowRes) || (skillRun && skillCfg && skillCfg.lowRes));
+  }
+  function applyLowResDom() {
+    try {
+      var on = isLowResActive();
+      if (document.documentElement) {
+        if (on) document.documentElement.classList.add('cotkhp-cool');
+        else document.documentElement.classList.remove('cotkhp-cool');
+      }
+      if (on) {
+        hideMon();
+        clearTimeout(tmUpd); tmUpd = 0;
+        clearTimeout(tmAfk); tmAfk = 0;
+      }
+    } catch (e) {}
+  }
+  // דגימה חד-פעמית של שם האויב ודרגת הקרב בתחילת סבב – שומרת על דיוק היומן בלי להריץ לולאת HP רציפה
+  function captureBattleMetaOnce() {
+    if (battleMetaCapturedForCycle === autoCycles) return;
+    try {
+      if (!document.querySelector('[data-hp]')) return;
+      var data = getHpBars(false);
+      if (data && (data.enemies.length > 0 || data.herd)) {
+        noteBattle(data);
+        battleMetaCapturedForCycle = autoCycles;
+      }
+    } catch (e) {}
+  }
 
   // ── מסך שחור חסכוני: מעדיף שכבת אנדרואיד חיצונית (מחוץ ל-WebView) כדי שהמשחק והלחיצות ירוצו חלק לגמרי ──
   var hasNativeDim = !!(window.CotkAccounts && typeof window.CotkAccounts.setNativeDim === 'function');
@@ -1960,14 +2002,16 @@ try {
   var lastDimStatusSent = '';
 
   function getBlackoutStatusText() {
-    if (elixirRun) {
-      var remTxt = elixirBagRem >= 0 ? (' · נותרו ~' + elixirBagRem.toLocaleString()) : '';
-      return '\uD83E\uDDEA ' + elixirStatus + ' · נשתו: ' + elixirDrunk.toLocaleString() + remTxt;
+    var lrIco = isLowResActive() ? '\u2744\uFE0F ' : '';
+    if (skillRun && !autoRun) {
+      return lrIco + '\uD83C\uDF2A ' + skillStatus + ' · שיקויים: ' + skillPotClicks + ' · טורנדו: ' + skillTornClicks;
     }
     var limStr = autoCfg.limit > 0 ? '/' + autoCfg.limit : '';
-    return autoRun
-      ? (autoStatus + ' · סבבים: ' + autoCycles + limStr)
-      : 'המשחק פעיל ברקע';
+    if (autoRun) {
+      var skPart = skillRun ? (' · טורנדו:' + skillTornClicks + ' שיקוי:' + skillPotClicks) : '';
+      return lrIco + autoStatus + ' · סבבים: ' + autoCycles + limStr + skPart;
+    }
+    return 'המשחק פעיל ברקע';
   }
 
   function setScreenDimNative(dim, statusTxt) {
@@ -2040,17 +2084,17 @@ try {
     blackoutOn = false;
     lastDimStatusSent = '';
     blackoutEl.style.display = 'none';
-    if (!autoRun && !elixirRun) setScreenAwake(false);
+    if (!autoRun && !skillRun) setScreenAwake(false);
     saveAutoPersist(true);
     if (autoRun && !autoTm && !destroyed) scheduleAuto(250);
-    if (elixirRun && !elixirTm && !destroyed) scheduleElixir(250);
+    if (skillRun && !skillTm && !destroyed) scheduleSkill(250);
   };
 
   window.__cotkOnProfileFocus = function () {
     lastTouch = Date.now();
     if (accOpen) renderAcc();
     if (autoRun && !autoTm && !destroyed) scheduleAuto(200);
-    if (elixirRun && !elixirTm && !destroyed) scheduleElixir(200);
+    if (skillRun && !skillTm && !destroyed) scheduleSkill(200);
     scheduleUpd(120);
     scheduleAfk(500, true);
   };
@@ -2062,6 +2106,20 @@ try {
       lastDimStatusSent = '';
       blackoutEl.style.display = 'none';
       saveAutoPersist(true);
+    }
+  };
+
+  // פעימת גיבוי מהשירות המקורי באנדרואיד כשהאפליקציה ברקע (למקרה ש-setTimeout מואט)
+  window.__cotkBgTick = function () {
+    if (destroyed || !isBgRunAllowed()) return;
+    var now = Date.now();
+    if (autoRun && (now - lastAutoStepAt) >= 900) {
+      clearTimeout(autoTm);
+      stepAuto();
+    }
+    if (skillRun && (now - lastSkillStepAt) >= 650) {
+      clearTimeout(skillTm);
+      stepSkill();
     }
   };
 
@@ -2180,9 +2238,13 @@ try {
     return isVisibleClickable(el) ? el : null;
   }
 
-  function getCandidateButtons() {
+  var AUTO_KEY_BTN_RE = /^(?:אוטומט|auto|ביטול|cancel|הילחם שוב|afk)$/i;
+  var AUTO_MULT_BTN_RE = /(?:^|\s)(?:[x×✕✖⨯*]\s*(?:1|5|60)|(?:1|5|60)\s*[x×✕✖⨯*])(?:\s|$)/i;
+
+  function getCandidateButtons(light) {
     var seen = [];
     var out = [];
+    var foundKeyInPrimary = false;
     function add(el) {
       if (!el || seen.indexOf(el) !== -1) return;
       if (!isVisibleClickable(el)) return;
@@ -2191,21 +2253,46 @@ try {
     }
 
     var primary = document.querySelectorAll('button, [role="button"], a');
-    for (var i = 0; i < primary.length; i++) add(primary[i]);
+    for (var i = 0; i < primary.length; i++) {
+      add(primary[i]);
+      if (!foundKeyInPrimary && seen.length && seen[seen.length - 1] === primary[i]) {
+        var pt = normBtnTxt(primary[i]);
+        if (AUTO_KEY_BTN_RE.test(pt) || AUTO_MULT_BTN_RE.test(pt)) foundKeyInPrimary = true;
+      }
+    }
+    // אם הכפתורים הרלוונטיים כבר נמצאו ב-button/a – מדלגים על סריקת div/span
+    if (foundKeyInPrimary) return out;
 
     var extras = document.querySelectorAll('div, span');
-    var maxScan = Math.min(extras.length, 2500);
-    for (var j = 0; j < maxScan; j++) {
-      var nd = extras[j];
-      if (!nd || nd.childElementCount > 4) continue;
-      if (nd.closest && nd.closest('[data-cotkhp]')) continue;
-      var rawTc = nd.textContent;
-      if (!rawTc || rawTc.length > 32) continue;
-      var txt = normBtnTxt(nd);
-      if (!txt || txt.length > 22) continue;
-      if (/^(?:אוטומט|auto|ביטול|cancel|הילחם שוב|afk)$/i.test(txt) ||
-          /(?:^|\s)(?:[x×✕✖⨯*]\s*(?:1|5|60)|(?:1|5|60)\s*[x×✕✖⨯*])(?:\s|$)/i.test(txt)) {
-        add(promoteToClickable(nd));
+    var total = extras.length;
+    if (light) {
+      // במצב הורדת משאבים סורקים רק עד 800 אלמנטים מהסוף (שבו מופיעים חלונות הניצחון/בחירה)
+      var stopIdx = Math.max(0, total - 800);
+      for (var j = total - 1; j >= stopIdx; j--) {
+        var nd = extras[j];
+        if (!nd || nd.childElementCount > 4) continue;
+        if (nd.closest && nd.closest('[data-cotkhp]')) continue;
+        var rawTc = nd.textContent;
+        if (!rawTc || rawTc.length > 32) continue;
+        var txt = normBtnTxt(nd);
+        if (!txt || txt.length > 22) continue;
+        if (AUTO_KEY_BTN_RE.test(txt) || AUTO_MULT_BTN_RE.test(txt)) {
+          add(promoteToClickable(nd));
+        }
+      }
+    } else {
+      var maxScan = Math.min(total, 2500);
+      for (var k = 0; k < maxScan; k++) {
+        var nd2 = extras[k];
+        if (!nd2 || nd2.childElementCount > 4) continue;
+        if (nd2.closest && nd2.closest('[data-cotkhp]')) continue;
+        var rawTc2 = nd2.textContent;
+        if (!rawTc2 || rawTc2.length > 32) continue;
+        var txt2 = normBtnTxt(nd2);
+        if (!txt2 || txt2.length > 22) continue;
+        if (AUTO_KEY_BTN_RE.test(txt2) || AUTO_MULT_BTN_RE.test(txt2)) {
+          add(promoteToClickable(nd2));
+        }
       }
     }
     return out;
@@ -2234,10 +2321,11 @@ try {
     var jy = (Math.random() - 0.5) * Math.min(6, r.height * 0.14);
     var cx = Math.max(2, Math.min(window.innerWidth - 2, r.left + r.width / 2 + jx));
     var cy = Math.max(2, Math.min(window.innerHeight - 2, r.top + r.height / 2 + jy));
-    if (!blackoutOn) showTapRing(cx, cy);
+    if (!blackoutOn && !isLowResActive()) showTapRing(cx, cy);
 
-    // לחיצת אנדרואיד אמיתית ישירות על ה-WebView (עובדת גם מתחת לשכבת ההחשכה החיצונית בלי להעיר אותה)
-    var canNative = useNativeFallback && isProfileForeground() && (!blackoutOn || hasNativeDim) &&
+    // לחיצת אנדרואיד אמיתית רק כשהאפליקציה בחזית; ברקע לוחצים דרך DOM + React Fiber ישירות
+    var inAppFg = isAppForeground();
+    var canNative = useNativeFallback && inAppFg && isProfileForeground() && (!blackoutOn || hasNativeDim) &&
       window.CotkAccounts && typeof window.CotkAccounts.tap === 'function' &&
       window.innerWidth > 0 && window.innerHeight > 0;
     if (canNative) {
@@ -2268,7 +2356,7 @@ try {
       }
     } catch (e5) {}
 
-    if (!clicked || useNativeFallback) {
+    if (!clicked || useNativeFallback || !inAppFg) {
       try {
         var fk = getFiberKey(el);
         var p = fk && el[fk] && (el[fk].memoizedProps || el[fk].pendingProps);
@@ -2562,8 +2650,8 @@ try {
     return rec;
   }
 
-  function findVictoryScreen() {
-    var btns = getCandidateButtons();
+  function findVictoryScreen(preBtns) {
+    var btns = preBtns || getCandidateButtons(isLowResActive());
     var autoBtn = null;
     for (var i = 0; i < btns.length; i++) {
       var t = normBtnTxt(btns[i]);
@@ -2604,8 +2692,8 @@ try {
     };
   }
 
-  function findCountPickerBtn(mult) {
-    var btns = getCandidateButtons();
+  function findCountPickerBtn(mult, preBtns) {
+    var btns = preBtns || getCandidateButtons(isLowResActive());
     var hasCancel = false;
     var hasOtherMult = false;
     var targetBtn = null;
@@ -2626,8 +2714,8 @@ try {
     return (targetBtn && (hasCancel || hasOtherMult)) ? targetBtn : null;
   }
 
-  function hasDefeatScreen() {
-    var btns = getCandidateButtons();
+  function hasDefeatScreen(preBtns) {
+    var btns = preBtns || getCandidateButtons(isLowResActive());
     for (var i = 0; i < btns.length; i++) {
       var t = normBtnTxt(btns[i]);
       if (!/הילחם שוב|חזור|אסוף|נסה שוב|אישור|ok|retry|return/i.test(t)) continue;
@@ -2662,6 +2750,8 @@ try {
     return JSON.stringify({
       version: VERSION,
       autoRun: autoRun,
+      lowRes: !!autoCfg.lowRes,
+      lowResActive: isLowResActive(),
       autoState: autoState,
       autoStatus: autoStatus,
       savedState: lsGet('autostate', null),
@@ -2959,7 +3049,7 @@ try {
   }
 
   function updateAutoUi() {
-    var anyRun = autoRun || elixirRun;
+    var anyRun = autoRun || skillRun;
     if (dock) {
       if (anyRun) dock.classList.add('autorun'); else dock.classList.remove('autorun');
     }
@@ -2967,24 +3057,32 @@ try {
       if (anyRun) {
         dockAuto.classList.add('run');
         dockAuto.textContent = '\u23F9\uFE0F';
-        dockAuto.title = elixirRun ? 'עצור שתיית שיקויים' : 'עצור מסלול לחיצות';
+        dockAuto.title = (skillRun && !autoRun) ? 'עצור שיקוי + טורנדו' : 'עצור אוטומציה';
       } else {
         dockAuto.classList.remove('run');
         dockAuto.textContent = '\u25B6\uFE0F';
-        dockAuto.title = 'מסלול לחיצות, שיקויים ויומן סבבים';
+        dockAuto.title = 'מסלול לחיצות, שיקוי + טורנדו ויומן סבבים';
       }
     }
-    if (elixirRun) {
-      var remStr = elixirBagRem >= 0 ? (' · נותרו ~' + elixirBagRem.toLocaleString()) : '';
-      autoBadgeTxt.textContent = '\uD83E\uDDEA ' + elixirStatus + ' · נשתו: ' + elixirDrunk.toLocaleString() + remStr;
-      autoBadge.style.display = 'flex';
-    } else if (autoRun) {
-      var limStr = autoCfg.limit > 0 ? '/' + autoCfg.limit : '';
-      autoBadgeTxt.textContent = '\u25B6\uFE0F ' + autoStatus + ' · סבבים: ' + autoCycles + limStr;
+    if (anyRun) {
+      if (!(blackoutOn && hasNativeDim)) {
+        var lrIco = isLowResActive() ? '\u2744\uFE0F ' : '';
+        var bTxt = '';
+        if (skillRun && !autoRun) {
+          bTxt = lrIco + '\uD83C\uDF2A ' + skillStatus + ' · שיקוי:' + skillPotClicks + ' · טורנדו:' + skillTornClicks;
+        } else {
+          var limStr = autoCfg.limit > 0 ? '/' + autoCfg.limit : '';
+          var skTxt = skillRun ? (' · \uD83C\uDF2A' + skillTornClicks + '/\uD83E\uDDEA' + skillPotClicks) : '';
+          bTxt = (lrIco || '\u25B6\uFE0F ') + autoStatus + ' · סבבים: ' + autoCycles + limStr + skTxt;
+        }
+        if (bTxt !== lastBadgeTxt) { lastBadgeTxt = bTxt; autoBadgeTxt.textContent = bTxt; }
+      }
       autoBadge.style.display = 'flex';
     } else {
+      lastBadgeTxt = '';
       autoBadge.style.display = 'none';
     }
+    syncBackgroundBridge(false);
     if (blackoutOn) updateBlackoutText();
     if (autoOpen) renderAuto();
   }
@@ -2998,39 +3096,39 @@ try {
 
     var h = '<div class="cx-h"><b>\u25B6\uFE0F מסלול לחיצות ויומן סבבים (v' + VERSION + ')</b><span class="cx-x" data-a="autoclose">\u2715</span></div>';
     h += '<div class="cx-tabs">' +
-      '<span class="cx-tab' + (autoTab === 'ctrl' ? ' on' : '') + '" data-a="atab" data-v="ctrl">\u2699\uFE0F קרבות</span>' +
-      '<span class="cx-tab' + (autoTab === 'elixir' ? ' on' : '') + '" data-a="atab" data-v="elixir">\uD83E\uDDEA שיקויים</span>' +
+      '<span class="cx-tab' + (autoTab === 'ctrl' ? ' on' : '') + '" data-a="atab" data-v="ctrl">\u2699\uFE0F אוטומט</span>' +
+      '<span class="cx-tab' + (autoTab === 'skills' ? ' on' : '') + '" data-a="atab" data-v="skills">\uD83C\uDF2A שיקוי + טורנדו</span>' +
       '<span class="cx-tab' + (autoTab === 'log' ? ' on' : '') + '" data-a="atab" data-v="log">\uD83D\uDCCB יומן (' + allRounds.length + ')</span>' +
       '</div>';
 
-    if (autoTab === 'elixir') {
-      var liveMod = findElixirModal();
-      var liveSlot = liveMod ? null : findElixirSlot();
-      var liveElixSee = liveMod
-        ? ('חלון שיקוי ההתעלות פתוח (' + (liveMod.bagCount >= 0 ? (liveMod.bagCount.toLocaleString() + ' בתרמיל') : liveMod.stage) + ') \u2705')
-        : (liveSlot
-          ? 'שיקוי ההתעלות זוהה בתרמיל \u2705'
-          : ((elixirHeroImg || elixirTileImg)
-            ? 'פתח את התרמיל (או את שיקוי ההתעלות)'
-            : 'פתח פעם אחת את שיקוי ההתעלות בתרמיל לזיהוי אוטומטי'));
-      var elixLimStr = elixirCfg.limit > 0 ? (' / ' + elixirCfg.limit.toLocaleString()) : '';
-      var elixBagStr = elixirBagRem >= 0 ? (' · <b>נותרו:</b> ~' + elixirBagRem.toLocaleString()) : '';
+    if (autoTab === 'skills') {
+      var livePot = findBattlePotionBtn();
+      var liveTorn = findTornadoBtn();
+      var potSee = livePot
+        ? ('זוהה (' + livePot.val.toLocaleString() + (livePot.val > 60 ? ' — גדול מ-60, ילחץ \u2705' : ' — עדיין פעיל, ממתין שיסתיים') + ')')
+        : 'לא זוהה כרגע (יימצא בתוך קרב)';
+      var tornSee = liveTorn ? 'זוהה למטה \u2705' : 'לא מופיע כרגע';
 
-      h += '<div class="cx-st"><b>מסלול:</b> שיקוי ההתעלות \u2190 <b>מקסימום \u00D750</b> \u2190 <b>שתה \u00D750</b> \u2190 <b>כן, לשתות</b> \u2190 <b>סגור</b> (עד שנגמר)<br>' +
-        '<b>מצב:</b> ' + esc(elixirStatus) + ' · <b>נשתו:</b> ' + elixirDrunk.toLocaleString() + elixLimStr + elixBagStr + '<br>' +
-        '<b>מזהה כרגע על המסך:</b> ' + esc(liveElixSee) + '</div>';
+      h += '<div class="cx-st"><b>שיקוי (שמאל למעלה):</b> לוחץ אוטומטית בכל פעם שהמספר גדול מ-<b>60</b><br>' +
+        '<b>טורנדו (למטה):</b> לוחץ אוטומטית בכל פעם ש-<b>טורנדו</b> מופיע שוב<br>' +
+        '<b>מצב:</b> ' + esc(skillStatus) + ' · <b>לחיצות:</b> \uD83E\uDDEA ' + skillPotClicks + ' · \uD83C\uDF2A ' + skillTornClicks + '<br>' +
+        '<b>שיקוי כרגע:</b> ' + esc(potSee) + '<br>' +
+        '<b>טורנדו כרגע:</b> ' + esc(tornSee) + '</div>';
 
-      h += '<div class="cx-row"><span class="cx-lbl">מהירות לחיצות:</span>';
-      [[250, 'מהיר'], [450, 'רגיל'], [800, 'איטי']].forEach(function (sp) {
-        h += '<span class="cx-opt' + (elixirCfg.stepMs === sp[0] ? ' on' : '') + '" data-a="esp" data-v="' + sp[0] + '">' + sp[1] + '</span>';
-      });
-      h += '</div>';
+      h += '<div class="cx-row"><span class="cx-lbl">פעולות פעילות:</span>' +
+        '<span class="cx-opt' + (skillCfg.potion ? ' on' : '') + '" data-a="skpot">\uD83E\uDDEA שיקוי (&gt;60): ' + (skillCfg.potion ? 'פעיל' : 'כבוי') + '</span>' +
+        '<span class="cx-opt' + (skillCfg.tornado ? ' on' : '') + '" data-a="sktorn">\uD83C\uDF2A טורנדו: ' + (skillCfg.tornado ? 'פעיל' : 'כבוי') + '</span></div>';
 
-      h += '<div class="cx-row"><span class="cx-lbl">עצור אחרי:</span>';
-      [[0, 'עד שנגמר'], [500, '500'], [1000, '1,000'], [5000, '5,000']].forEach(function (lm) {
-        h += '<span class="cx-opt' + (elixirCfg.limit === lm[0] ? ' on' : '') + '" data-a="elim" data-v="' + lm[0] + '">' + lm[1] + '</span>';
-      });
-      h += '</div>';
+      h += '<div class="cx-row"><span class="cx-lbl">הורדת משאבים:</span>' +
+        '<span class="cx-opt' + (skillCfg.lowRes ? ' on' : '') + '" data-a="sklowres">' +
+        (skillCfg.lowRes ? '\u2744\uFE0F פעיל (עוצר HP/AFK ואנימציות)' : 'כבוי') + '</span></div>';
+
+      h += '<div class="cx-row"><span class="cx-lbl">ריצה ברקע:</span>' +
+        '<span class="cx-opt' + (autoCfg.bgRun ? ' on' : '') + '" data-a="abgrun">' +
+        (autoCfg.bgRun ? '\uD83D\uDD04 פעיל (ממשיך במעבר אפליקציה)' : 'כבוי') + '</span></div>';
+      if (hasAccBridge && !hasBgRunBridge) {
+        h += '<div class="cx-note" style="color:#fca5a5;margin:2px 0 4px">\u26A0 להרצה מלאה ברקע יש לעדכן גם את build-apk.yml ולהתקין את ה-APK החדש.</div>';
+      }
 
       h += '<div class="cx-row"><span class="cx-lbl">החשכה אוטומטית:</span>';
       [[0, 'ידני בלבד'], [15, '15 שנ׳'], [30, '30 שנ׳'], [60, '60 שנ׳']].forEach(function (d) {
@@ -3039,15 +3137,15 @@ try {
       h += '</div>';
 
       h += '<div class="cx-row" style="margin-top:10px">';
-      if (elixirRun) {
-        h += '<span class="cx-stop" data-a="estop">\u23F9 עצור שתיית שיקויים</span>';
+      if (skillRun) {
+        h += '<span class="cx-stop" data-a="sstop">\u23F9 עצור שיקוי + טורנדו</span>';
       } else {
-        h += '<span class="cx-go" data-a="estart">\u25B6 התחל שתיית שיקויים</span>';
+        h += '<span class="cx-go" data-a="sstart">\u25B6 הפעל שיקוי + טורנדו</span>';
       }
       h += '<span class="cx-opt" data-a="adimnow">\uD83C\uDF19 החשך מסך</span>';
-      h += '<span class="cx-opt" data-a="erst">אפס זיהוי</span>';
-      h += '<span class="cx-opt" data-a="edbg">אבחון</span></div>';
-      h += '<div class="cx-note">בטיחות: המערכת מוודאת בכל סבב שמדובר ב"שיקוי ההתעלות" (Elixir of Life) בלבד, ועוצרת אוטומטית ברגע שהשיקויים נגמרים בתרמיל.</div>';
+      h += '<span class="cx-opt" data-a="spick">\uD83C\uDFAF בחר שיקוי ידנית</span>';
+      h += '<span class="cx-opt" data-a="sdbg">אבחון</span></div>';
+      h += '<div class="cx-note">אפשר להפעיל לבד בקרב בוס או במקביל למסלול האוטומט. אם כפתור השיקוי לא מזוהה אוטומטית, לחץ על "בחר שיקוי ידנית" וגע פעם אחת בכפתור השיקוי.</div>';
       autoEl.innerHTML = h;
       return;
     }
@@ -3219,6 +3317,17 @@ try {
     });
     h += '</div>';
 
+    h += '<div class="cx-row"><span class="cx-lbl">הורדת משאבים:</span>' +
+      '<span class="cx-opt' + (autoCfg.lowRes ? ' on' : '') + '" data-a="alowres">' +
+      (autoCfg.lowRes ? '\u2744\uFE0F פעיל (עוצר HP/AFK ואנימציות)' : 'כבוי') + '</span></div>';
+
+    h += '<div class="cx-row"><span class="cx-lbl">ריצה ברקע:</span>' +
+      '<span class="cx-opt' + (autoCfg.bgRun ? ' on' : '') + '" data-a="abgrun">' +
+      (autoCfg.bgRun ? '\uD83D\uDD04 פעיל (ממשיך במעבר אפליקציה)' : 'כבוי') + '</span></div>';
+    if (hasAccBridge && !hasBgRunBridge) {
+      h += '<div class="cx-note" style="color:#fca5a5;margin:2px 0 4px">\u26A0 להרצה מלאה ברקע יש לעדכן גם את build-apk.yml ולהתקין את ה-APK החדש.</div>';
+    }
+
     h += '<div class="cx-row"><span class="cx-lbl">החשכה אוטומטית:</span>';
     [[0, 'ידני בלבד'], [15, '15 שנ׳'], [30, '30 שנ׳'], [60, '60 שנ׳']].forEach(function (d) {
       h += '<span class="cx-opt' + (autoCfg.dimSec === d[0] ? ' on' : '') + '" data-a="adim" data-v="' + d[0] + '">' + d[1] + '</span>';
@@ -3241,7 +3350,7 @@ try {
     }
     h += '<span class="cx-opt" data-a="adimnow">\uD83C\uDF19 החשך מסך</span>';
     h += '<span class="cx-opt" data-a="adbg">העתק אבחון</span></div>';
-    h += '<div class="cx-note">כל סבב שמסתיים נרשם אוטומטית בלשונית "יומן סבבים" עם זמן הקרב, זהב, ניסיון, יהלומים, קופסאות וציוד מיוחד.</div>';
+    h += '<div class="cx-note">במצב הורדת משאבים: מוניטור ה-HP, סריקות ה-AFK ואנימציות/טשטוש GPU נעצרים אוטומטית בזמן הריצה וחוזרים מיד עם העצירה. כל סבב נרשם אוטומטית ביומן הסבבים.</div>';
     autoEl.innerHTML = h;
   }
 
@@ -3261,9 +3370,10 @@ try {
 
   function startAuto() {
     if (autoRun) return;
-    if (elixirRun) stopElixir('');
     var startedOnVic = !!findVictoryScreen();
     autoRun = true;
+    battleMetaCapturedForCycle = -1;
+    lastRareScanAt = 0;
     autoOpen = false;
     autoEl.style.display = 'none';
     autoCycles = 0;
@@ -3282,10 +3392,13 @@ try {
     autoTapAttempts = 0;
     autoPhaseAt = Date.now();
     lastTouch = autoPhaseAt;
+    applyLowResDom();
+    syncBackgroundBridge(true);
+    if (!startedOnVic && isLowResActive()) captureBattleMetaOnce();
     saveAutoPersist(true);
     if (autoCfg.keepAwake) setScreenAwake(true);
     updateAutoUi();
-    toast('מסלול הלחיצות הופעל (אוטומט ← ×' + autoCfg.mult + ')', 2400);
+    toast(autoCfg.lowRes ? ('מצב אוטומטי הופעל + הורדת משאבים ❄️ (×' + autoCfg.mult + ')') : ('מסלול הלחיצות הופעל (אוטומט ← ×' + autoCfg.mult + ')'), 2600);
     scheduleAuto(220);
   }
 
@@ -3297,10 +3410,19 @@ try {
     autoState = 'idle';
     autoStatus = reason ? ('נעצר (' + reason + ')') : 'כבוי';
     awaitingRoundResult = false;
-    setBlackout(false);
+    battleMetaCapturedForCycle = -1;
+    applyLowResDom();
+    syncBackgroundBridge(true);
+    if (!skillRun) {
+      setBlackout(false);
+      setScreenAwake(false);
+    }
     saveAutoPersist(true);
-    setScreenAwake(false);
     updateAutoUi();
+    if (!destroyed) {
+      scheduleUpd(400);
+      scheduleAfk(1200, false);
+    }
     if (wasRunning && reason) toast('מסלול הלחיצות נעצר: ' + reason, 3200);
   }
 
@@ -3345,6 +3467,9 @@ try {
     sawVictoryGone = saved.sawGone !== false;
     autoPhaseAt = saved.phaseAt || Date.now();
     autoStatus = 'ממשיך אחרי טעינת קרב...';
+    battleMetaCapturedForCycle = -1;
+    applyLowResDom();
+    syncBackgroundBridge(true);
     if (autoCfg.keepAwake) setScreenAwake(true);
     var shouldDim = hasNativeDim ? nativeDimmed : !!saved.blackout;
     if (shouldDim) {
@@ -3369,7 +3494,8 @@ try {
   }
 
   function stepAutoInner() {
-    if (document.hidden) { scheduleAuto(1000); return; }
+    lastAutoStepAt = Date.now();
+    if (document.hidden && !isBgRunAllowed()) { scheduleAuto(1000); return; }
 
     saveAutoPersist(false);
 
@@ -3380,18 +3506,21 @@ try {
       return;
     }
 
-    if (isProfileForeground() && !blackoutOn && !autoOpen && autoCfg.dimSec > 0 && (Date.now() - lastTouch) >= autoCfg.dimSec * 1000) {
+    if (isAppForeground() && isProfileForeground() && !blackoutOn && !autoOpen && autoCfg.dimSec > 0 && (Date.now() - lastTouch) >= autoCfg.dimSec * 1000) {
       setBlackout(true);
     }
 
-    if (hasDefeatScreen()) {
+    var now = Date.now();
+    var lowRes = isLowResActive();
+    var tickBtns = getCandidateButtons(lowRes);
+
+    if (hasDefeatScreen(tickBtns)) {
       stopAuto('זוהתה תבוסה');
       return;
     }
 
-    var now = Date.now();
-    var countBtn = findCountPickerBtn(autoCfg.mult);
-    var vic = countBtn ? null : findVictoryScreen();
+    var countBtn = findCountPickerBtn(autoCfg.mult, tickBtns);
+    var vic = countBtn ? null : findVictoryScreen(tickBtns);
 
     // ── שלב 2: כפתור ×1 / ×5 / ×60 מופיע על המסך ──
     if (countBtn) {
@@ -3467,20 +3596,28 @@ try {
       vicStableSince = 0;
       vicNotReadySince = 0;
       autoTapAttempts = 0;
-      scanRareDropBanner();
+      if (lowRes) captureBattleMetaOnce();
+      if (!lowRes || (now - lastRareScanAt) >= 3500) {
+        lastRareScanAt = now;
+        scanRareDropBanner();
+      }
+      var nextBattlePoll = 600;
       if (autoState === 'after_auto' && now - autoPhaseAt < 5000) {
         autoStatus = 'ממתין לכפתור ×' + autoCfg.mult + '...';
+        nextBattlePoll = lowRes ? 550 : 450;
       } else if (autoState === 'in_battle_last') {
         autoStatus = 'סבב אחרון (' + autoCycles + '/' + autoCfg.limit + ')...';
+        nextBattlePoll = lowRes ? 1500 : 600;
       } else {
         if (autoState !== 'in_battle') {
           autoState = 'in_battle';
           saveAutoPersist(true);
         }
         autoStatus = 'בקרב – ממתין למסך ניצחון...';
+        nextBattlePoll = lowRes ? 1500 : 600;
       }
       updateAutoUi();
-      scheduleAuto(600);
+      scheduleAuto(nextBattlePoll);
       return;
     }
 
@@ -3590,83 +3727,91 @@ try {
     }
   }
 
-  // ── מנוע שתייה אוטומטית לשיקוי ההתעלות (Elixir of Life) עד שנגמרים השיקויים ──
-  var ELIXIR_TITLE_RE = /שיקוי\s+ההתעלות|elixir\s+of\s+life/i;
-  var ELIXIR_IMG_KW_RE = /elixir[_\-\s]?of[_\-\s]?life|elixiroflife|ascen|התעלות/i;
-  var lockedElixirTileEl = null;
-  var lastElixirSlotInfo = null;
+  // ── מנוע אוטומציית קרב: שיקוי (>60 בשמאל למעלה) + כפתור טורנדו (למטה) ──
+  var POTION_KW_RE = /potion|elixir|flask|bottle|power|buff|brew|שיקוי/i;
 
-  function normImgKey(src) {
+  function normSkillImg(src) {
     if (!src) return '';
     var s = String(src).trim();
-    if (s.indexOf('data:') === 0) {
-      return s.length > 180 ? (s.slice(0, 120) + '|' + s.length + '|' + s.slice(-40)) : s;
-    }
+    if (s.indexOf('data:') === 0) return s.length > 160 ? (s.slice(0, 100) + '|' + s.length) : s;
     return s.split('?')[0].split('#')[0].trim();
   }
 
-  function imgKeysEqual(a, b) {
-    var ka = normImgKey(a), kb = normImgKey(b);
-    if (!ka || !kb) return false;
-    if (ka === kb) return true;
-    if (ka.indexOf('data:') !== 0 && kb.indexOf('data:') !== 0) {
-      var ta = ka.split('/').pop();
-      var tb2 = kb.split('/').pop();
-      if (ta && tb2 && ta.length > 5 && ta === tb2) return true;
+  function extractSkillBtnImg(el) {
+    if (!el || el === document.body) return '';
+    try {
+      if (el.tagName === 'IMG' && el.src) return normSkillImg(el.src);
+      if (el.querySelector) {
+        var im = el.querySelector('img');
+        if (im && im.src) return normSkillImg(im.src);
+      }
+      var bg = window.getComputedStyle(el).backgroundImage || '';
+      var m = bg.match(/url\(["']?([^"')]+)["']?\)/i);
+      if (m && m[1]) return normSkillImg(m[1]);
+    } catch (e) {}
+    return '';
+  }
+
+  function parsePotionBadgeNum(raw) {
+    if (!raw) return -1;
+    var s = String(raw).replace(/[\u200e\u200f\u00a0]/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!s || s.length > 16) return -1;
+    if (/[:\/%\-]/.test(s)) return -1;
+    // מסיר רק תו כפל אופציונלי בתחילה/סוף ומוודא שמדובר במספר נקי בלבד (תומך בפסיקים וב-k/m)
+    var m = s.match(/^[×x]?\s*(\d[\d,]*(?:\.\d+)?)\s*([kKmM])?\s*[×x]?$/);
+    if (!m) return -1;
+    var v = parseFloat(m[1].replace(/,/g, ''));
+    if (isNaN(v)) return -1;
+    var u = (m[2] || '').toLowerCase();
+    if (u === 'k') v *= 1e3;
+    else if (u === 'm') v *= 1e6;
+    return Math.round(v);
+  }
+
+  function isInHorizontalStrip(el) {
+    try {
+      var p = el && el.parentElement;
+      if (!p || p === document.body) return false;
+      var ch = p.children;
+      if (!ch || ch.length < 4) return false;
+      var er = el.getBoundingClientRect();
+      var eCy = er.top + er.height / 2;
+      var sameRow = 0;
+      for (var i = 0; i < ch.length; i++) {
+        var cr = ch[i].getBoundingClientRect ? ch[i].getBoundingClientRect() : null;
+        if (!cr || cr.width < 12 || cr.height < 12) continue;
+        if (Math.abs((cr.top + cr.height / 2) - eCy) <= 14) sameRow++;
+      }
+      return sameRow >= 4;
+    } catch (e) { return false; }
+  }
+
+  function fiberHasPotionHint(el) {
+    var fk = getFiberKey(el);
+    if (!fk || !el[fk]) return false;
+    var f = el[fk];
+    for (var i = 0; i < 8 && f; i++) {
+      var p = f.memoizedProps || f.pendingProps;
+      if (p && typeof p === 'object') {
+        var ks = ['title', 'aria-label', 'name', 'id', 'type', 'key', 'alt', 'className'];
+        for (var ki = 0; ki < ks.length; ki++) {
+          var v = p[ks[ki]];
+          if (typeof v === 'string' && POTION_KW_RE.test(v)) return true;
+        }
+      }
+      f = f.return;
     }
     return false;
   }
 
-  function matchesElixirImg(src) {
-    if (!src) return false;
-    if (elixirTileImg && imgKeysEqual(src, elixirTileImg)) return true;
-    if (elixirHeroImg && imgKeysEqual(src, elixirHeroImg)) return true;
-    return false;
-  }
-
-  function getBgImgUrl(el) {
-    try {
-      var bg = window.getComputedStyle(el).backgroundImage || '';
-      if (!bg || bg === 'none' || bg.indexOf('url(') === -1) return '';
-      var m = bg.match(/url\(["']?([^"')]+)["']?\)/i);
-      return (m && m[1]) ? m[1] : '';
-    } catch (e) { return ''; }
-  }
-
-  // טיפוס מוגבל גודל עבור אריח בתרמיל – לעולם לא מטפס לשורה שלמה או לכל הגריד!
-  function promoteToInventoryTile(el) {
+  function promoteToPotionBtn(el) {
     var cur = el;
     var best = null;
     for (var up = 0; cur && cur !== document.body && up < 5; up++, cur = cur.parentElement) {
       if (cur.getAttribute && cur.getAttribute('data-cotkhp')) return null;
       var r = cur.getBoundingClientRect ? cur.getBoundingClientRect() : null;
-      if (!r || r.width < 22 || r.height < 22) continue;
-      if (r.width > 155 || r.height > 155) break;
-      if (!isVisibleClickable(cur)) continue;
-      var tag = cur.tagName;
-      if (tag === 'BUTTON' || tag === 'A' || cur.getAttribute('role') === 'button' || hasReactClick(cur)) {
-        return cur;
-      }
-      try {
-        if (window.getComputedStyle(cur).cursor === 'pointer') {
-          best = cur;
-        }
-      } catch (e) {}
-      if (!best && r.width >= 42 && r.height >= 42) best = cur;
-    }
-    return best || (isVisibleClickable(el) ? el : null);
-  }
-
-  // טיפוס מוגבל גודל עבור כפתור בתוך חלון השיקוי – לעולם לא מטפס לכרטיס המודאל או לרקע!
-  function promoteToModalBtn(el, container) {
-    var cur = el;
-    var best = null;
-    for (var up = 0; cur && cur !== container && cur !== document.body && up < 5; up++, cur = cur.parentElement) {
-      var r = cur.getBoundingClientRect ? cur.getBoundingClientRect() : null;
-      if (!r || r.width < 22 || r.height < 16) continue;
-      if (r.height > 96) break;
-      var tc = normBtnTxt(cur);
-      if (tc.length > 32) break;
+      if (!r || r.width < 28 || r.height < 28) continue;
+      if (r.width > 125 || r.height > 125) break;
       if (!isVisibleClickable(cur)) continue;
       var tag = cur.tagName;
       if (tag === 'BUTTON' || tag === 'A' || cur.getAttribute('role') === 'button' || hasReactClick(cur)) {
@@ -3675,743 +3820,314 @@ try {
       try {
         if (window.getComputedStyle(cur).cursor === 'pointer') best = cur;
       } catch (e) {}
+      if (!best && r.width >= 40 && r.height >= 40) best = cur;
     }
     return best || (isVisibleClickable(el) ? el : null);
   }
 
-  function fiberHasElixir(el) {
-    var fk = getFiberKey(el);
-    if (!fk || !el[fk]) return false;
-    var f = el[fk];
-    for (var i = 0; i < 10 && f; i++) {
-      var p = f.memoizedProps || f.pendingProps;
-      if (p && typeof p === 'object') {
-        var checkObjs = [p, p.item, p.slot, p.data, p.entry, p.potion, p.itemData, p.info];
-        for (var ci = 0; ci < checkObjs.length; ci++) {
-          var o2 = checkObjs[ci];
-          if (!o2 || typeof o2 !== 'object') continue;
-          var ks = ['name', 'title', 'label', 'id', 'key', 'type', 'itemId', 'itemKey', 'slug', 'heName', 'enName', 'subtitle'];
-          for (var ki = 0; ki < ks.length; ki++) {
-            var val = o2[ks[ki]];
-            if (typeof val === 'string' && (ELIXIR_TITLE_RE.test(val) || /elixir_of_life|elixirOfLife/i.test(val))) {
-              return true;
+  function captureManualPotionTarget(t) {
+    var btn = promoteToPotionBtn(t);
+    if (!btn) {
+      toast('לא זוהה כפתור תקין – נסה לגעת ישירות במרכז השיקוי', 2600);
+      return;
+    }
+    var r = btn.getBoundingClientRect();
+    lockedPotionEl = btn;
+    var im = extractSkillBtnImg(btn);
+    if (im) skillCfg.potImg = im;
+    skillCfg.potX = window.innerWidth > 0 ? Math.round(((r.left + r.width / 2) / window.innerWidth) * 1000) / 1000 : 0;
+    skillCfg.potY = window.innerHeight > 0 ? Math.round(((r.top + r.height / 2) / window.innerHeight) * 1000) / 1000 : 0;
+    lsSet('skillcfg', skillCfg);
+    var v = parsePotionBadgeNum(btn.textContent || '');
+    toast('כפתור השיקוי ננעל' + (v >= 0 ? (' (כרגע: ' + v.toLocaleString() + ')') : '') + ' \u2705', 2600);
+    if (autoOpen) renderAuto();
+  }
+
+  function findBattlePotionBtn() {
+    var vw = window.innerWidth || 1;
+    var vh = window.innerHeight || 1;
+
+    // 1. בדיקה מהירה של כפתור שננעל ידנית או נמצא קודם
+    if (lockedPotionEl) {
+      try {
+        if (document.body && document.body.contains(lockedPotionEl) && isVisibleClickable(lockedPotionEl)) {
+          var lr = lockedPotionEl.getBoundingClientRect();
+          if (lr.width >= 30 && lr.width <= 125 && lr.height >= 30 && lr.height <= 125) {
+            var lv = parsePotionBadgeNum(lockedPotionEl.textContent || '');
+            if (lv >= 0) {
+              return { el: lockedPotionEl, val: lv, raw: (lockedPotionEl.textContent || '').trim(), tier: 'locked', x: Math.round(lr.left + lr.width / 2), y: Math.round(lr.top + lr.height / 2) };
             }
           }
         }
-      }
-      f = f.return;
+      } catch (eL) {}
+      lockedPotionEl = null;
     }
-    return false;
-  }
 
-  function isOnInventoryScreen() {
-    try {
-      var tc = document.body ? (document.body.textContent || '') : '';
-      return /יהלומים/.test(tc) && (/אבני חן/.test(tc) || /מסחר ונכסים/.test(tc) || /תרמיל/.test(tc));
-    } catch (e) { return false; }
-  }
-
-  function parseDrinkButtonText(t) {
-    if (!t) return null;
-    if (/כן|כמה|שתית|לשתות|מתי/.test(t)) return null;
-    var m1 = t.match(/^(?:שתה|drink)(?:\s*(?:[x×✕✖⨯*]\s*(\d+)|(\d+)\s*[x×✕✖⨯*]|(\d+)))?$/i);
-    if (m1) return parseInt(m1[1] || m1[2] || m1[3] || '1', 10) || 1;
-    var m2 = t.match(/^(?:[x×✕✖⨯*]\s*(\d+)|(\d+)\s*[x×✕✖⨯*])\s*(?:שתה|drink)$/i);
-    if (m2) return parseInt(m2[1] || m2[2] || '1', 10) || 1;
-    return null;
-  }
-
-  function isRealModalBtn(el) {
-    if (!el) return false;
-    var tag = el.tagName;
-    return tag === 'BUTTON' || tag === 'A' || el.getAttribute('role') === 'button' || hasReactClick(el);
-  }
-
-  function findModalClickables(container) {
+    var root = document.body;
+    if (!root || !root.querySelectorAll) return null;
     var seen = [];
-    var out = [];
-    function add(el) {
+    var candidates = [];
+
+    function pushCand(el) {
       if (!el || seen.indexOf(el) !== -1) return;
       if (!isVisibleClickable(el)) return;
-      var r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
-      if (!r || r.height > 96) return;
       seen.push(el);
-      out.push(el);
-    }
-    var primary = container.querySelectorAll('button, [role="button"], a');
-    for (var i = 0; i < primary.length; i++) add(primary[i]);
-
-    // סריקה משלימה רק לאלמנטים שאינם בתוך כפתור קיים ואינם עוטפים כפתורים קיימים
-    var nodes = container.querySelectorAll('div, span');
-    var maxN = Math.min(nodes.length, 350);
-    for (var j = 0; j < maxN; j++) {
-      var nd = nodes[j];
-      if (!nd || nd.childElementCount > 4) continue;
-      if (nd.closest && nd.closest('button, [role="button"], a')) continue;
-      if (nd.querySelector && nd.querySelector('button, [role="button"], a')) continue;
-      var raw = nd.textContent || '';
-      if (!raw || raw.length > 36) continue;
-      var t = normBtnTxt(nd);
-      if (!t || t.length > 26) continue;
-      if (/מקסימום|max|שתה|drink|כן\s+לשתות|yes\s+drink|סגור|close|לא\s+עכשיו/i.test(t)) {
-        var promoted = promoteToModalBtn(nd, container);
-        if (promoted && !(promoted.querySelector && promoted.querySelector('button, [role="button"], a'))) {
-          add(promoted);
-        }
-      }
-    }
-    return out;
-  }
-
-  function isMaxPresetText(t) {
-    if (!t || t.length > 22) return false;
-    return /^(?:מקסימום|max)(?:\s*[x×✕✖⨯*]?\s*\d+)?$|^(?:[x×✕✖⨯*]?\s*\d+\s*[x×✕✖⨯*]?\s*)(?:מקסימום|max)$/i.test(t);
-  }
-
-  function extractModalButtons(container) {
-    var btns = findModalClickables(container);
-    var closeBtn = null, confirmBtn = null, drinkBtn = null, maxBtn = null;
-    var drinkBtnQty = 0, maxCap = 50;
-
-    function pickBetter(cur, cand) {
-      if (!cur) return cand;
-      if (!isRealModalBtn(cur) && isRealModalBtn(cand)) return cand;
-      return cur;
+      candidates.push(el);
     }
 
-    for (var bi = 0; bi < btns.length; bi++) {
-      var b = btns[bi];
-      var t = normBtnTxt(b);
-      if (!t) continue;
-      if (/^(?:סגור|close)$/i.test(t)) {
-        closeBtn = pickBetter(closeBtn, b);
-      } else if (/^כן\s+לשתות$|^yes\s+drink$/i.test(t)) {
-        confirmBtn = pickBetter(confirmBtn, b);
-      } else if (isMaxPresetText(t)) {
-        maxBtn = pickBetter(maxBtn, b);
-        var mm = t.match(/(\d+)/);
-        if (mm) maxCap = parseInt(mm[1], 10) || 50;
-      } else {
-        var dq = parseDrinkButtonText(t);
-        if (dq !== null) {
-          var prevD = drinkBtn;
-          drinkBtn = pickBetter(drinkBtn, b);
-          if (drinkBtn === b || !prevD) drinkBtnQty = dq;
-        }
-      }
-    }
-    return {
-      btns: btns,
-      closeBtn: closeBtn,
-      confirmBtn: confirmBtn,
-      drinkBtn: drinkBtn,
-      maxBtn: maxBtn,
-      drinkBtnQty: drinkBtnQty,
-      maxCap: maxCap
-    };
-  }
+    var primary = root.querySelectorAll('button, [role="button"], a');
+    for (var i = 0; i < primary.length; i++) pushCand(primary[i]);
 
-  // גיבוי ישיר לסליידר הכמות במודאל (React controlled input) במקרה שכפתור המקסימום לא הגיב
-  function setElixirSliderToMax(container, targetQty) {
-    try {
-      if (!container) return false;
-      var rng = container.querySelector('input[type="range"], input[type="number"]');
-      if (!rng) return false;
-      var maxAttr = parseInt(rng.max || '0', 10);
-      var desired = maxAttr > 0 ? Math.min(targetQty, maxAttr) : targetQty;
-      if (desired <= 1) return false;
-      var setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
-      if (setter && setter.set) setter.set.call(rng, String(desired));
-      else rng.value = String(desired);
-      try { rng.dispatchEvent(new Event('input', { bubbles: true })); } catch (e1) {}
-      try { rng.dispatchEvent(new Event('change', { bubbles: true })); } catch (e2) {}
-      try {
-        var fk = getFiberKey(rng);
-        var p = fk && rng[fk] && (rng[fk].memoizedProps || rng[fk].pendingProps);
-        if (p && typeof p.onChange === 'function') {
-          p.onChange({ target: rng, currentTarget: rng });
-        }
-      } catch (e3) {}
-      return true;
-    } catch (e) { return false; }
-  }
-
-  // למידה מדויקת של תמונת הבקבוק המרכזית בלבד (מעל כותרת 'שיקוי ההתעלות', מרובעת, ממורכזת ולא בתוך כפתור)
-  function learnElixirHeroFromModal(container, titleEl) {
-    try {
-      var modR = container.getBoundingClientRect ? container.getBoundingClientRect() : null;
-      var titR = titleEl.getBoundingClientRect ? titleEl.getBoundingClientRect() : null;
-      if (!modR || !titR) return;
-      var modMidX = modR.left + modR.width / 2;
-      var bestUrl = '';
-      var bestArea = 0;
-
-      var imgs = container.querySelectorAll('img');
-      for (var i = 0; i < imgs.length; i++) {
-        var im = imgs[i];
-        if (!im.src) continue;
-        if (im.closest && im.closest('button, [role="button"]')) continue;
-        var r = im.getBoundingClientRect ? im.getBoundingClientRect() : null;
-        if (!r || r.width < 40 || r.height < 40 || r.width > 175 || r.height > 175) continue;
-        var ratio = r.width / r.height;
-        if (ratio < 0.7 || ratio > 1.4) continue;
-        if (r.bottom > titR.top + 28) continue;
-        if (Math.abs((r.left + r.width / 2) - modMidX) > modR.width * 0.28) continue;
-        var area = r.width * r.height;
-        if (area > bestArea) {
-          bestArea = area;
-          bestUrl = im.src;
-        }
-      }
-
-      if (!bestUrl) {
-        var bgs = container.querySelectorAll('div, span');
-        for (var j = 0; j < Math.min(bgs.length, 60); j++) {
-          var el = bgs[j];
-          if (el.closest && el.closest('button, [role="button"]')) continue;
-          var br = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
-          if (!br || br.width < 40 || br.height < 40 || br.width > 175 || br.height > 175) continue;
-          var bratio = br.width / br.height;
-          if (bratio < 0.7 || bratio > 1.4) continue;
-          if (br.bottom > titR.top + 28) continue;
-          if (Math.abs((br.left + br.width / 2) - modMidX) > modR.width * 0.28) continue;
-          var bgu = getBgImgUrl(el);
-          if (bgu && !/frame|border|btn|button|ornament|corner|close/i.test(bgu)) {
-            var ba = br.width * br.height;
-            if (ba > bestArea) {
-              bestArea = ba;
-              bestUrl = bgu;
-            }
-          }
-        }
-      }
-
-      if (bestUrl) {
-        var hk = normImgKey(bestUrl);
-        if (hk && hk !== elixirHeroImg) {
-          elixirHeroImg = hk;
-          lsSet('elixir_hero_v18', elixirHeroImg);
-        }
-      }
-
-      // אם המשתמש נגע באריח בתרמיל ממש לפני שהחלון נפתח (עד 4 שניות) – שומרים גם את תמונת האריח
-      if (lastTileImgUrl && (Date.now() - lastTileImgAt) < 4000) {
-        var tk = normImgKey(lastTileImgUrl);
-        if (tk && tk !== elixirTileImg) {
-          elixirTileImg = tk;
-          lsSet('elixir_tile_v18', elixirTileImg);
-        }
-        if (lastTileEl) lockedElixirTileEl = lastTileEl;
-      }
-    } catch (e) {}
-  }
-
-  function findElixirModal() {
-    var root = document.body;
-    if (!root || !root.querySelectorAll) return null;
-    var nodes = root.querySelectorAll('h1, h2, h3, div, span, p');
-    var titleEl = null;
-    // סריקה מהסוף להתחלה – חלונות קופצים/Portals של React תמיד נמצאים בסוף ה-DOM
-    for (var i = nodes.length - 1; i >= 0; i--) {
-      var el = nodes[i];
-      if (!el || el.childElementCount > 2) continue;
-      if (el.closest && el.closest('[data-cotkhp]')) continue;
-      var raw = (el.textContent || '').trim();
-      if (raw.length < 6 || raw.length > 48) continue;
-      if (ELIXIR_TITLE_RE.test(raw)) {
-        var r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
-        if (r && r.width > 20 && r.height > 8 && r.bottom > 0 && r.top < window.innerHeight) {
-          titleEl = el;
-          break;
-        }
-      }
-    }
-    if (!titleEl) return null;
-
-    var container = null;
-    var bestInfo = null;
-    var n = titleEl.parentElement;
-    for (var up = 0; n && n !== document.body && up < 12; up++, n = n.parentElement) {
-      var tc = (n.textContent || '').replace(/\s+/g, ' ').trim();
-      if (tc.length > 3500) break;
-      if (/שתה|לשתות|סגור|מקסימום|בתרמיל|שתית/.test(tc)) {
-        var info = extractModalButtons(n);
-        container = n;
-        bestInfo = info;
-        if (info.closeBtn || info.confirmBtn || (info.drinkBtn && (info.maxBtn || /כמה לשתות|בתרמיל/.test(tc)))) {
-          break;
-        }
-      }
-    }
-    if (!container || !bestInfo) return null;
-
-    learnElixirHeroFromModal(container, titleEl);
-
-    var cText = (container.textContent || '').replace(/\u00a0/g, ' ').replace(/[\u200e\u200f]/g, '').replace(/\s+/g, ' ').trim();
-    var bagCount = -1;
-    var bagM = cText.match(/[×x]?\s*([\d,]+)\s*[×x]?\s*בתרמיל|בתרמיל\s*[×x]?\s*([\d,]+)/i);
-    if (bagM) {
-      bagCount = parseInt(String(bagM[1] || bagM[2]).replace(/,/g, ''), 10);
-      if (isNaN(bagCount)) bagCount = -1;
-    }
-
-    var closeBtn = bestInfo.closeBtn;
-    var confirmBtn = bestInfo.confirmBtn;
-    var drinkBtn = bestInfo.drinkBtn;
-    var maxBtn = bestInfo.maxBtn;
-    var drinkBtnQty = bestInfo.drinkBtnQty;
-    var maxCap = bestInfo.maxCap;
-
-    var stage = 'unknown';
-    var drunkNow = 0;
-    if (closeBtn && (/שתית|עודכן במסך התכונות/i.test(cText) || (!confirmBtn && !drinkBtn))) {
-      stage = 'done';
-      var dnM = cText.match(/שתית\s*([\d,]+)\s*שיקוי/);
-      if (dnM) drunkNow = parseInt(dnM[1].replace(/,/g, ''), 10) || 0;
-    } else if (confirmBtn) {
-      stage = 'confirm';
-    } else if (drinkBtn) {
-      stage = 'select';
-    }
-
-    var curQty = drinkBtnQty || 1;
-    if (stage === 'select' && curQty <= 1) {
-      var rng = container.querySelector('input[type="range"], input[type="number"]');
-      if (rng && rng.value) {
-        var rv = parseInt(rng.value, 10);
-        if (rv > 1) curQty = rv;
-      }
-    }
-    var targetQty = bagCount > 0 ? Math.min(maxCap, bagCount) : maxCap;
-
-    return {
-      container: container,
-      stage: stage,
-      bagCount: bagCount,
-      curQty: curQty,
-      targetQty: targetQty,
-      drunkNow: drunkNow,
-      closeBtn: closeBtn,
-      confirmBtn: confirmBtn,
-      drinkBtn: drinkBtn,
-      maxBtn: maxBtn,
-      btnTexts: bestInfo.btns.slice(0, 12).map(normBtnTxt)
-    };
-  }
-
-  function isValidInventoryTileRect(tile) {
-    if (!tile || !isVisibleClickable(tile)) return false;
-    var r = tile.getBoundingClientRect ? tile.getBoundingClientRect() : null;
-    if (!r || r.width < 38 || r.height < 38 || r.width > 155 || r.height > 155) return false;
-    var ratio = r.width / r.height;
-    if (ratio < 0.65 || ratio > 1.55) return false;
-    var txt = (tile.textContent || '').trim();
-    if (/^[xX×✕✖]$/.test(txt)) return false;
-    if (/יהלומים|אבני חן|מסחר ונכסים/.test(txt)) return false;
-    return true;
-  }
-
-  function scoreInventoryTile(tile, baseScore) {
-    var sc = baseScore;
-    var txt = (tile.textContent || '').replace(/\s+/g, ' ').trim();
-    if (/^\+\d+$/.test(txt)) sc -= 30;
-    else if (/\d+\s*[kKmM]|\b\d{2,}\b/.test(txt)) sc += 8;
-    return sc;
-  }
-
-  function findElixirSlot() {
-    if (!isOnInventoryScreen()) return null;
-    var root = document.body;
-    if (!root || !root.querySelectorAll) return null;
+    // סריקה משלימה לכפתור שיקוי המצויר כ-div עם תמונה באזור השמאלי-עליון של זירת הקרב
     var imgs = root.querySelectorAll('img');
-    var bestTile = null;
-    var bestScore = 0;
-    var bestMeta = null;
-
-    for (var i = 0; i < imgs.length; i++) {
-      var im = imgs[i];
+    for (var j = 0; j < imgs.length; j++) {
+      var im = imgs[j];
       if (!im || (im.closest && im.closest('[data-cotkhp]'))) continue;
       var ir = im.getBoundingClientRect ? im.getBoundingClientRect() : null;
-      if (!ir || ir.width < 24 || ir.height < 24 || ir.width > 140 || ir.height > 140) continue;
-      if (ir.bottom <= 0 || ir.top >= window.innerHeight || ir.right <= 0 || ir.left >= window.innerWidth) continue;
+      if (!ir || ir.width < 22 || ir.height < 22 || ir.width > 120 || ir.height > 120) continue;
+      var icx = ir.left + ir.width / 2;
+      var icy = ir.top + ir.height / 2;
+      if (icx > vw * 0.36 || icy < vh * 0.18 || icy > vh * 0.46) continue;
+      pushCand(promoteToPotionBtn(im));
+    }
 
-      var tile = promoteToInventoryTile(im);
-      if (!isValidInventoryTileRect(tile)) continue;
+    var best = null;
+    var bestScore = 0;
+    for (var k = 0; k < candidates.length; k++) {
+      var el = candidates[k];
+      var r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+      if (!r || r.width < 34 || r.height < 34 || r.width > 120 || r.height > 120) continue;
+      var ratio = r.width / r.height;
+      if (ratio < 0.65 || ratio > 1.55) continue;
+      var cx = r.left + r.width / 2;
+      var cy = r.top + r.height / 2;
+      // העיגול הירוק: צד שמאל של המסך, מתחת לשורת הדמויות/המטבעות ומעל השעון
+      if (cx > vw * 0.36 || cy < vh * 0.21 || cy > vh * 0.45) continue;
+      if (isInHorizontalStrip(el)) continue;
 
-      var sc = 0, tier = '';
-      if (fiberHasElixir(tile) || fiberHasElixir(im)) {
-        sc = scoreInventoryTile(tile, 100);
-        tier = 'fiber';
-      } else if (matchesElixirImg(im.src)) {
-        sc = scoreInventoryTile(tile, 80);
-        tier = 'img';
-      } else {
-        var meta = (im.src || '') + ' ' + (im.alt || '') + ' ' + (tile.title || '') + ' ' + (tile.getAttribute('aria-label') || '');
-        if (ELIXIR_IMG_KW_RE.test(meta)) {
-          sc = scoreInventoryTile(tile, 60);
-          tier = 'kw';
-        }
+      var raw = (el.textContent || '').replace(/\s+/g, ' ').trim();
+      var val = parsePotionBadgeNum(raw);
+      if (val < 0) continue;
+      // התעלמות משורת תגים קטנים עם × (כמו ×204)
+      if (/^[×x•]/.test(raw) && r.width < 46) continue;
+
+      var sc = 40;
+      var imgUrl = extractSkillBtnImg(el);
+      if (imgUrl) sc += 25;
+      if (skillCfg.potImg && imgUrl && imgUrl === skillCfg.potImg) sc += 55;
+      if (skillCfg.potX > 0 && skillCfg.potY > 0) {
+        var dist = Math.abs(cx / vw - skillCfg.potX) + Math.abs(cy / vh - skillCfg.potY);
+        if (dist < 0.08) sc += 45;
       }
+      var meta = imgUrl + ' ' + (el.title || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.className || '');
+      if (POTION_KW_RE.test(meta) || fiberHasPotionHint(el)) sc += 35;
+      if (r.width >= 44 && r.height >= 44 && r.width <= 96 && r.height <= 96) sc += 15;
+      if (cy >= vh * 0.255 && cy <= vh * 0.38) sc += 12;
+      if (el.tagName === 'BUTTON' || el.getAttribute('role') === 'button' || hasReactClick(el)) sc += 15;
+
       if (sc > bestScore) {
         bestScore = sc;
-        bestTile = tile;
-        var tr = tile.getBoundingClientRect();
-        bestMeta = { tier: tier, score: sc, x: Math.round(tr.left + tr.width / 2), y: Math.round(tr.top + tr.height / 2), w: Math.round(tr.width), h: Math.round(tr.height), txt: (tile.textContent || '').trim().slice(0, 20), img: normImgKey(im.src).slice(-50) };
+        best = { el: el, val: val, raw: raw, tier: 'auto', score: sc, x: Math.round(cx), y: Math.round(cy), img: imgUrl.slice(-50) };
       }
     }
 
-    if (bestTile) {
-      lastElixirSlotInfo = bestMeta;
-      return bestTile;
+    if (best) lockedPotionEl = best.el;
+    return best;
+  }
+
+  function findTornadoBtn() {
+    var vh = window.innerHeight || 1;
+    var root = document.body;
+    if (!root || !root.querySelectorAll) return null;
+
+    var primary = root.querySelectorAll('button, [role="button"], a');
+    for (var i = 0; i < primary.length; i++) {
+      var b = primary[i];
+      if (!isVisibleClickable(b)) continue;
+      var r = b.getBoundingClientRect();
+      if (r.top < vh * 0.55) continue;
+      var t = normBtnTxt(b);
+      if (/^(?:טורנדו|tornado)$/i.test(t)) return b;
     }
 
-    // חיפוש משלים ב-background-image (אם התרמיל מצייר אייקונים כרקע ולא <img>)
-    if (elixirHeroImg || elixirTileImg) {
-      var bgCandidates = root.querySelectorAll('button, [role="button"], div');
-      var maxBg = Math.min(bgCandidates.length, 900);
-      for (var j = bgCandidates.length - 1; j >= Math.max(0, bgCandidates.length - maxBg); j--) {
-        var el = bgCandidates[j];
-        if (!el || (el.closest && el.closest('[data-cotkhp]'))) continue;
-        var br = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
-        if (!br || br.width < 32 || br.height < 32 || br.width > 145 || br.height > 145) continue;
-        if (br.bottom <= 0 || br.top >= window.innerHeight) continue;
-        var bgu = getBgImgUrl(el);
-        if (bgu && matchesElixirImg(bgu)) {
-          var tEl = promoteToInventoryTile(el);
-          if (isValidInventoryTileRect(tEl)) {
-            var tr2 = tEl.getBoundingClientRect();
-            lastElixirSlotInfo = { tier: 'bg', score: 75, x: Math.round(tr2.left + tr2.width / 2), y: Math.round(tr2.top + tr2.height / 2), w: Math.round(tr2.width), h: Math.round(tr2.height), txt: (tEl.textContent || '').trim().slice(0, 20), img: normImgKey(bgu).slice(-50) };
-            return tEl;
-          }
+    // גיבוי אם הכפתור הוא div/span לחיץ בחלק התחתון של המסך
+    var nodes = root.querySelectorAll('div, span');
+    var stopAt = Math.max(0, nodes.length - 600);
+    for (var j = nodes.length - 1; j >= stopAt; j--) {
+      var nd = nodes[j];
+      if (!nd || nd.childElementCount > 4) continue;
+      if (nd.closest && nd.closest('[data-cotkhp]')) continue;
+      var raw = nd.textContent || '';
+      if (!raw || raw.length > 26) continue;
+      var t2 = normBtnTxt(nd);
+      if (/^(?:טורנדו|tornado)$/i.test(t2)) {
+        var promoted = promoteToClickable(nd);
+        if (promoted) {
+          var pr = promoted.getBoundingClientRect();
+          if (pr.top >= vh * 0.55) return promoted;
         }
       }
     }
-
-    // גיבוי בטוח: האריח שהמשתמש לחץ עליו, רק אם עדיין מרובע בגודל אריח ותמונתו עדיין זהה לתמונת השיקוי
-    if (lockedElixirTileEl && elixirBagRem > 0 && document.body.contains(lockedElixirTileEl) && isValidInventoryTileRect(lockedElixirTileEl)) {
-      var curImg = extractElemImgUrl(lockedElixirTileEl);
-      if (curImg && matchesElixirImg(curImg)) {
-        var tr3 = lockedElixirTileEl.getBoundingClientRect();
-        lastElixirSlotInfo = { tier: 'locked', score: 70, x: Math.round(tr3.left + tr3.width / 2), y: Math.round(tr3.top + tr3.height / 2), w: Math.round(tr3.width), h: Math.round(tr3.height), txt: (lockedElixirTileEl.textContent || '').trim().slice(0, 20), img: normImgKey(curImg).slice(-50) };
-        return lockedElixirTileEl;
-      }
-    }
-
-    lastElixirSlotInfo = null;
     return null;
   }
 
-  function hasOtherOpenModal() {
-    try {
-      var btns = getCandidateButtons();
-      for (var i = 0; i < btns.length; i++) {
-        var t = normBtnTxt(btns[i]);
-        if (/^(?:סגור|לא עכשיו|מכור|השתמש|צייד|פתח|הסר|שדרג|נעל|בטל נעילה)$/i.test(t)) {
-          var p = btns[i].parentElement;
-          for (var up = 0; p && p !== document.body && up < 5; up++, p = p.parentElement) {
-            var tc = p.textContent || '';
-            if (tc.length > 2200) break;
-            if (/יהלומים/.test(tc) && /אבני חן/.test(tc)) break;
-            if (/קשור לדמות|לא סחיר|מכור פריט|להשתמש ב|בתרמיל|רמת פריט/.test(tc) && !ELIXIR_TITLE_RE.test(tc)) return true;
-          }
-        }
-      }
-    } catch (e) {}
-    return false;
-  }
-
-  function dumpElixirDebug() {
-    var mod = findElixirModal();
-    var slot = findElixirSlot();
+  function dumpSkillDebug() {
+    var pot = findBattlePotionBtn();
+    var torn = findTornadoBtn();
+    var tr = torn ? torn.getBoundingClientRect() : null;
     return JSON.stringify({
       version: VERSION,
-      elixirRun: elixirRun,
-      elixirPhase: elixirPhase,
-      elixirStatus: elixirStatus,
-      elixirDrunk: elixirDrunk,
-      elixirBagRem: elixirBagRem,
-      elixirHeroImg: elixirHeroImg.slice(-60),
-      elixirTileImg: elixirTileImg.slice(-60),
-      lastTileImgUrl: normImgKey(lastTileImgUrl).slice(-60),
-      onInventory: isOnInventoryScreen(),
-      slotFound: !!slot,
-      slotInfo: lastElixirSlotInfo,
-      modal: mod ? {
-        stage: mod.stage,
-        bagCount: mod.bagCount,
-        curQty: mod.curQty,
-        targetQty: mod.targetQty,
-        drunkNow: mod.drunkNow,
-        hasMax: !!mod.maxBtn,
-        maxBtnInfo: mod.maxBtn ? (function (b) {
-          var br = b.getBoundingClientRect();
-          return { tag: b.tagName, txt: normBtnTxt(b), rc: hasReactClick(b), x: Math.round(br.left + br.width / 2), y: Math.round(br.top + br.height / 2), w: Math.round(br.width), h: Math.round(br.height) };
-        })(mod.maxBtn) : null,
-        hasDrink: !!mod.drinkBtn,
-        hasConfirm: !!mod.confirmBtn,
-        hasClose: !!mod.closeBtn,
-        btnTexts: mod.btnTexts
-      } : null
+      skillRun: skillRun,
+      skillCfg: skillCfg,
+      skillStatus: skillStatus,
+      skillPotClicks: skillPotClicks,
+      skillTornClicks: skillTornClicks,
+      lowResActive: isLowResActive(),
+      potion: pot ? { val: pot.val, raw: pot.raw, tier: pot.tier, score: pot.score || 0, x: pot.x, y: pot.y, img: pot.img || '' } : null,
+      tornado: torn ? { tag: torn.tagName, txt: normBtnTxt(torn), x: Math.round(tr.left + tr.width / 2), y: Math.round(tr.top + tr.height / 2), rc: hasReactClick(torn) } : null
     }, null, 1);
   }
 
-  function scheduleElixir(ms) {
-    clearTimeout(elixirTm);
-    if (!elixirRun || destroyed) return;
-    elixirTm = setTimeout(stepElixir, ms);
+  function scheduleSkill(ms) {
+    clearTimeout(skillTm);
+    if (!skillRun || destroyed) return;
+    skillTm = setTimeout(stepSkill, ms);
   }
 
-  function startElixir() {
-    if (elixirRun) return;
-    if (autoRun) stopAuto('');
-    elixirRun = true;
+  function startSkill() {
+    if (skillRun) return;
+    if (!skillCfg.potion && !skillCfg.tornado) {
+      toast('הפעל לפחות פעולה אחת (שיקוי או טורנדו)', 2400);
+      return;
+    }
+    skillRun = true;
     autoOpen = false;
     autoEl.style.display = 'none';
-    elixirCycles = 0;
-    elixirDrunk = 0;
-    elixirBagRem = -1;
-    elixirPhase = 'scan';
-    elixirPhaseAt = Date.now();
-    elixirTapTries = 0;
-    elixirMaxTries = 0;
-    elixirLastBatch = 50;
-    elixirMissingCnt = 0;
-    elixirWrongModalAt = 0;
-    elixirStatus = 'מתחיל שתיית שיקויים...';
+    skillPotClicks = 0;
+    skillTornClicks = 0;
+    lastSkillPotTapAt = 0;
+    skillPotTries = 0;
+    lastSkillTornTapAt = 0;
+    skillTornTries = 0;
+    sawTornadoGone = true;
+    skillStatus = 'מאזין לקרב...';
     lastTouch = Date.now();
+    applyLowResDom();
+    syncBackgroundBridge(true);
     if (autoCfg.keepAwake) setScreenAwake(true);
     updateAutoUi();
-    toast('הופעלה שתייה אוטומטית של שיקוי ההתעלות', 2400);
-    scheduleElixir(200);
+    toast('הופעלה אוטומציית שיקוי (>60) + טורנדו' + (skillCfg.lowRes ? ' \u2744\uFE0F' : ''), 2600);
+    scheduleSkill(220);
   }
 
-  function stopElixir(reason) {
-    var wasRunning = elixirRun;
-    elixirRun = false;
-    clearTimeout(elixirTm);
-    elixirTm = 0;
-    elixirPhase = 'idle';
-    elixirStatus = reason ? ('נעצר (' + reason + ')') : 'כבוי';
-    setBlackout(false);
-    setScreenAwake(false);
+  function stopSkill(reason) {
+    var wasRunning = skillRun;
+    skillRun = false;
+    clearTimeout(skillTm);
+    skillTm = 0;
+    skillPickMode = false;
+    skillStatus = reason ? ('נעצר (' + reason + ')') : 'כבוי';
+    applyLowResDom();
+    syncBackgroundBridge(true);
+    if (!autoRun) {
+      setBlackout(false);
+      setScreenAwake(false);
+    }
     updateAutoUi();
-    if (wasRunning && reason) toast('שתיית שיקויים נעצרה: ' + reason, 3800);
+    if (!destroyed && !isLowResActive()) {
+      scheduleUpd(400);
+      scheduleAfk(1200, false);
+    }
+    if (wasRunning && reason) toast('שיקוי + טורנדו נעצר: ' + reason, 3000);
   }
 
-  function stepElixir() {
-    elixirTm = 0;
-    if (!elixirRun || destroyed) return;
+  function stepSkill() {
+    skillTm = 0;
+    if (!skillRun || destroyed) return;
     try {
-      stepElixirInner();
+      stepSkillInner();
     } catch (e) {
       reportErr(e);
-      if (elixirRun && !destroyed) scheduleElixir(800);
+      if (skillRun && !destroyed) scheduleSkill(800);
     }
   }
 
-  function stepElixirInner() {
-    if (document.hidden) { scheduleElixir(1000); return; }
+  function stepSkillInner() {
+    lastSkillStepAt = Date.now();
+    if (document.hidden && !isBgRunAllowed()) { scheduleSkill(1000); return; }
 
     if (editCfg || tblOpen || accOpen) {
-      elixirStatus = 'מושהה (תפריט פתוח)';
+      skillStatus = 'מושהה (תפריט פתוח)';
       updateAutoUi();
-      scheduleElixir(600);
+      scheduleSkill(700);
       return;
     }
 
-    if (isProfileForeground() && !blackoutOn && !autoOpen && autoCfg.dimSec > 0 && (Date.now() - lastTouch) >= autoCfg.dimSec * 1000) {
+    if (isAppForeground() && isProfileForeground() && !blackoutOn && !autoOpen && autoCfg.dimSec > 0 && (Date.now() - lastTouch) >= autoCfg.dimSec * 1000) {
       setBlackout(true);
     }
 
     var now = Date.now();
-    var jitter = Math.round(Math.random() * 90);
-    var stepWait = elixirCfg.stepMs + jitter;
-    var mod = findElixirModal();
+    var acted = false;
 
-    if (mod) {
-      elixirMissingCnt = 0;
-      elixirWrongModalAt = 0;
-      if (mod.bagCount >= 0) elixirBagRem = mod.bagCount;
-
-      // ── מסך 5: תוצאה ("שתית 50 שיקויים") ← לחיצה על "סגור" ──
-      if (mod.stage === 'done' && mod.closeBtn) {
-        if (elixirPhase !== 'wait_close') {
-          var batch = mod.drunkNow > 0 ? mod.drunkNow : elixirLastBatch;
-          elixirCycles++;
-          elixirDrunk += batch;
-          if (elixirBagRem >= 0) elixirBagRem = Math.max(0, elixirBagRem - batch);
-          elixirPhase = 'wait_close';
-          elixirPhaseAt = now;
-          elixirTapTries = 1;
-          elixirMaxTries = 0;
-          performTap(mod.closeBtn, false);
-          elixirStatus = 'סוגר תוצאה (סבב #' + elixirCycles + ')...';
-          updateAutoUi();
-          scheduleElixir(stepWait);
-          return;
-        }
-        if (now - elixirPhaseAt > 1400) {
-          elixirPhaseAt = now;
-          elixirTapTries++;
-          performTap(mod.closeBtn, elixirTapTries >= 2);
-          if (elixirTapTries >= 6) { stopElixir('לא הצלחתי לסגור את חלון התוצאה'); return; }
-        }
-        scheduleElixir(300);
-        return;
-      }
-
-      // ── מסך 4: אישור ("כן, לשתות") ──
-      if (mod.stage === 'confirm' && mod.confirmBtn) {
-        if (elixirPhase !== 'wait_done') {
-          elixirPhase = 'wait_done';
-          elixirPhaseAt = now;
-          elixirTapTries = 1;
-          performTap(mod.confirmBtn, false);
-          elixirStatus = 'מאשר שתייה (' + elixirLastBatch + ')...';
-          updateAutoUi();
-          scheduleElixir(Math.max(450, stepWait));
-          return;
-        }
-        if (now - elixirPhaseAt > 2200) {
-          elixirPhaseAt = now;
-          elixirTapTries++;
-          performTap(mod.confirmBtn, elixirTapTries >= 2);
-          if (elixirTapTries >= 5) { stopElixir('אין תגובה מהשרת באישור השתייה'); return; }
-        }
-        scheduleElixir(300);
-        return;
-      }
-
-      // ── מסך 2-3: בחירת כמות ("מקסימום ×50" ← "שתה ×50") ──
-      if (mod.stage === 'select' && mod.drinkBtn) {
-        if (mod.bagCount === 0) {
-          stopElixir('נגמרו כל שיקויי ההתעלות! (נשתו ' + elixirDrunk.toLocaleString() + ')');
-          return;
-        }
-        if (elixirCfg.limit > 0 && elixirDrunk >= elixirCfg.limit) {
-          stopElixir('הושג היעד (' + elixirDrunk.toLocaleString() + ' שיקויים)');
-          return;
-        }
-
-        if (elixirPhase === 'wait_confirm') {
-          if (now - elixirPhaseAt < 1400) {
-            scheduleElixir(240);
-            return;
-          }
-          elixirPhase = 'select_drink';
-        }
-
-        var needMax = (mod.targetQty > 1 && mod.curQty < mod.targetQty);
-        if (needMax) {
-          elixirPhase = 'tap_max';
-          elixirPhaseAt = now;
-          elixirMaxTries++;
-          if (elixirMaxTries <= 2 && mod.maxBtn) {
-            performTap(mod.maxBtn, elixirMaxTries >= 2);
-            elixirStatus = 'בוחר מקסימום \u00D7' + mod.targetQty + '...';
-          } else if (elixirMaxTries <= 4) {
-            if (mod.maxBtn) performTap(mod.maxBtn, true);
-            setElixirSliderToMax(mod.container, mod.targetQty);
-            elixirStatus = 'מכוון כמות ל-\u00D7' + mod.targetQty + '...';
+    // 1. העיגול הירוק: שיקוי קרב — אם המספר גדול מ-60, סימן שנגמר ← לוחצים עליו שוב
+    if (skillCfg.potion) {
+      var pot = findBattlePotionBtn();
+      if (pot) {
+        if (pot.val > 60) {
+          if (now - lastSkillPotTapAt >= 2400) {
+            var useNativePot = skillPotTries >= 1;
+            if (performTap(pot.el, useNativePot)) {
+              if (skillPotTries === 0) skillPotClicks++;
+              skillPotTries++;
+              lastSkillPotTapAt = now;
+              skillStatus = 'לחץ שיקוי (' + pot.val.toLocaleString() + ' > 60)';
+              acted = true;
+            }
           } else {
-            stopElixir('לא הצלחתי לבחור מקסימום \u00D7' + mod.targetQty + ' (עצירת בטיחות כדי לא לשתות 1)');
-            return;
+            skillStatus = 'ממתין להפעלת השיקוי...';
           }
-          updateAutoUi();
-          scheduleElixir(stepWait);
-          return;
+        } else {
+          skillPotTries = 0;
+          skillStatus = 'שיקוי פעיל (' + pot.val + ' שנ׳)';
         }
-
-        elixirLastBatch = mod.curQty > 0 ? mod.curQty : mod.targetQty;
-        var drinkRetry = (elixirPhase === 'select_drink');
-        elixirPhase = 'wait_confirm';
-        elixirPhaseAt = now;
-        elixirTapTries = drinkRetry ? (elixirTapTries + 1) : 1;
-        performTap(mod.drinkBtn, elixirTapTries >= 2);
-        elixirStatus = 'לוחץ שתה \u00D7' + elixirLastBatch + '...';
-        updateAutoUi();
-        scheduleElixir(stepWait);
-        return;
-      }
-
-      elixirStatus = 'מזהה כפתורים בחלון השיקוי...';
-      updateAutoUi();
-      scheduleElixir(350);
-      return;
-    }
-
-    // ── אין חלון שיקוי פתוח: אנחנו במסך התרמיל ──
-    if (elixirCfg.limit > 0 && elixirDrunk >= elixirCfg.limit) {
-      stopElixir('הושג היעד (' + elixirDrunk.toLocaleString() + ' שיקויים)');
-      return;
-    }
-
-    if (hasOtherOpenModal()) {
-      if (!elixirWrongModalAt) elixirWrongModalAt = now;
-      if (now - elixirWrongModalAt > 1200) {
-        stopElixir('נפתח חלון שאינו שיקוי ההתעלות (עצירת בטיחות)');
-        return;
-      }
-      scheduleElixir(350);
-      return;
-    }
-    elixirWrongModalAt = 0;
-
-    if (elixirPhase === 'wait_open') {
-      if (now - elixirPhaseAt < 1400) {
-        scheduleElixir(240);
-        return;
       }
     }
 
-    var slot = findElixirSlot();
-    if (slot) {
-      elixirMissingCnt = 0;
-      var isRetryOpen = (elixirPhase === 'wait_open');
-      elixirPhase = 'wait_open';
-      elixirPhaseAt = now;
-      elixirTapTries = isRetryOpen ? (elixirTapTries + 1) : 1;
-      elixirMaxTries = 0;
-      performTap(slot, elixirTapTries >= 2);
-      elixirStatus = 'פותח שיקוי ההתעלות...';
-      updateAutoUi();
-      if (elixirTapTries >= 6) {
-        stopElixir('לא הצלחתי לפתוח את שיקוי ההתעלות');
-        return;
+    // 2. העיגול האדום: כפתור טורנדו למטה — כל פעם שמופיע שוב, לוחצים עליו
+    if (!acted && skillCfg.tornado) {
+      var tornBtn = findTornadoBtn();
+      if (tornBtn) {
+        var minGap = sawTornadoGone ? 850 : 1600;
+        if (now - lastSkillTornTapAt >= minGap) {
+          var useNativeTorn = !sawTornadoGone && skillTornTries >= 1;
+          if (performTap(tornBtn, useNativeTorn)) {
+            if (sawTornadoGone || skillTornTries === 0) skillTornClicks++;
+            skillTornTries++;
+            sawTornadoGone = false;
+            lastSkillTornTapAt = now;
+            skillStatus = 'נלחץ טורנדו #' + skillTornClicks;
+            acted = true;
+          }
+        }
+      } else {
+        sawTornadoGone = true;
+        skillTornTries = 0;
+        if (!skillCfg.potion || skillStatus === 'מאזין לקרב...') {
+          skillStatus = 'ממתין לטורנדו...';
+        }
       }
-      scheduleElixir(stepWait);
-      return;
     }
 
-    // השיקוי לא נמצא בתרמיל
-    if (elixirBagRem === 0 && elixirCycles > 0) {
-      stopElixir('\uD83C\uDF89 נגמרו כל שיקויי ההתעלות! (נשתו ' + elixirDrunk.toLocaleString() + ')');
-      return;
-    }
-
-    if (isOnInventoryScreen() && (elixirCycles > 0 || elixirHeroImg || elixirTileImg)) {
-      elixirMissingCnt++;
-      if (elixirMissingCnt >= 5) {
-        stopElixir('\uD83C\uDF89 נגמרו שיקויי ההתעלות! (נשתו ' + elixirDrunk.toLocaleString() + ')');
-        return;
-      }
-      elixirStatus = 'בודק אם נותרו שיקויים (' + elixirMissingCnt + '/5)...';
-      updateAutoUi();
-      scheduleElixir(450);
-      return;
-    }
-
-    elixirPhase = 'wait_learn';
-    elixirStatus = 'גע פעם אחת בשיקוי ההתעלות בתרמיל...';
     updateAutoUi();
-    scheduleElixir(500);
+    scheduleSkill(acted ? 550 : (skillCfg.lowRes ? 600 : 420));
   }
 
   autoBadge.addEventListener('click', function (e) {
     e.stopPropagation();
     var el = e.target && e.target.closest ? e.target.closest('[data-a]') : null;
     var a = el ? el.getAttribute('data-a') : '';
-    if (a === 'abstop') { if (elixirRun) stopElixir('נעצר על ידך'); else stopAuto('נעצר על ידך'); }
+    if (a === 'abstop') { if (autoRun) stopAuto('נעצר על ידך'); if (skillRun) stopSkill('נעצר על ידך'); }
     else if (a === 'abdim') setBlackout(true);
     else toggleAuto();
   });
@@ -4467,19 +4183,45 @@ try {
     else if (a === 'adim') { autoCfg.dimSec = +v || 0; lsSet('autocfg', autoCfg); renderAuto(); }
     else if (a === 'adimnow') { lastTouch = Date.now(); setScreenAwake(true); setBlackout(true); }
     else if (a === 'adbg') copyText(dumpAutoDebug());
+    else if (a === 'alowres') {
+      autoCfg.lowRes = !autoCfg.lowRes;
+      lsSet('autocfg', autoCfg);
+      applyLowResDom();
+      if (!isLowResActive() && !destroyed) {
+        scheduleUpd(300);
+        scheduleAfk(1000, false);
+      }
+      updateAutoUi();
+    }
+    else if (a === 'abgrun') {
+      autoCfg.bgRun = !autoCfg.bgRun;
+      lsSet('autocfg', autoCfg);
+      syncBackgroundBridge(true);
+      updateAutoUi();
+    }
     else if (a === 'astart') startAuto();
     else if (a === 'astop') stopAuto('נעצר על ידך');
-    else if (a === 'esp') { elixirCfg.stepMs = +v || 450; lsSet('elixircfg', elixirCfg); renderAuto(); }
-    else if (a === 'elim') { elixirCfg.limit = +v || 0; lsSet('elixircfg', elixirCfg); renderAuto(); }
-    else if (a === 'estart') startElixir();
-    else if (a === 'estop') stopElixir('נעצר על ידך');
-    else if (a === 'erst') {
-      elixirHeroImg = ''; elixirTileImg = ''; lockedElixirTileEl = null; lastElixirSlotInfo = null;
-      lsSet('elixir_hero_v18', ''); lsSet('elixir_tile_v18', '');
-      toast('זיהוי תמונת השיקוי אופס – פתח פעם אחת את שיקוי ההתעלות', 2600);
-      renderAuto();
+    else if (a === 'skpot') { skillCfg.potion = !skillCfg.potion; lsSet('skillcfg', skillCfg); renderAuto(); }
+    else if (a === 'sktorn') { skillCfg.tornado = !skillCfg.tornado; lsSet('skillcfg', skillCfg); renderAuto(); }
+    else if (a === 'sklowres') {
+      skillCfg.lowRes = !skillCfg.lowRes;
+      lsSet('skillcfg', skillCfg);
+      applyLowResDom();
+      if (!isLowResActive() && !destroyed) {
+        scheduleUpd(300);
+        scheduleAfk(1000, false);
+      }
+      updateAutoUi();
     }
-    else if (a === 'edbg') copyText(dumpElixirDebug());
+    else if (a === 'sstart') startSkill();
+    else if (a === 'sstop') stopSkill('נעצר על ידך');
+    else if (a === 'spick') {
+      skillPickMode = true;
+      autoOpen = false;
+      autoEl.style.display = 'none';
+      toast('גע עכשיו פעם אחת בכפתור השיקוי (שמאל למעלה)...', 4500);
+    }
+    else if (a === 'sdbg') copyText(dumpSkillDebug());
   });
 
   // ── טבלת AFK ──
@@ -4852,7 +4594,7 @@ try {
   // ── לולאת עדכון קלה ומסתגלת (750ms בקרב פעיל, 1500ms במנוחה, מושהית ברקע ובמגע) ──
   var empty = 0, lastHtml = '', tmUpd = 0;
   function scheduleUpd(ms) {
-    if (destroyed) return;
+    if (destroyed || isLowResActive()) return;
     clearTimeout(tmUpd);
     tmUpd = setTimeout(tickUpd, ms);
   }
@@ -4912,7 +4654,7 @@ try {
   }
   function tickUpd() {
     tmUpd = 0;
-    if (destroyed || document.hidden) return;
+    if (destroyed || document.hidden || isLowResActive()) return;
     if (Date.now() - lastTouch < 400) { scheduleUpd(400); return; }
     var t0 = Date.now();
     var inBattle = false;
@@ -4925,9 +4667,9 @@ try {
   }
   function onVis() {
     if (!document.hidden) {
-      if (blackoutOn && !autoRun && !elixirRun) setBlackout(false);
+      if (blackoutOn && !autoRun && !skillRun) setBlackout(false);
       if (autoRun && !autoTm) scheduleAuto(250);
-      if (elixirRun && !elixirTm) scheduleElixir(250);
+      if (skillRun && !skillTm) scheduleSkill(250);
       scheduleUpd(250);
       scheduleAfk(600, true);
     }
@@ -4952,23 +4694,26 @@ try {
     rounds: function () { return lsGet('autorounds', []); },
     startAuto: startAuto,
     stopAuto: stopAuto,
-    startElixir: startElixir,
-    stopElixir: stopElixir,
+    startSkill: startSkill,
+    stopSkill: stopSkill,
     destroy: function (reloading) {
       destroyed = true;
       clearTimeout(tmUpd);
       clearTimeout(tmAfk);
       clearTimeout(ttT);
       clearTimeout(autoTm);
-      clearTimeout(elixirTm);
-      if (!reloading || (!autoRun && !elixirRun)) {
+      clearTimeout(skillTm);
+      try { if (document.documentElement) document.documentElement.classList.remove('cotkhp-cool'); } catch (e) {}
+      if (!reloading || (!autoRun && !skillRun)) {
         setScreenDimNative(false, '');
         setScreenAwake(false);
+        try { if (hasBgRunBridge) window.CotkAccounts.setBackgroundRun(false, ''); } catch (e) {}
       }
       if (!reloading) {
         try { delete window.__cotkOnScreenWake; } catch (e) {}
         try { delete window.__cotkOnProfileFocus; } catch (e) {}
         try { delete window.__cotkOnProfileBlur; } catch (e) {}
+        try { delete window.__cotkBgTick; } catch (e) {}
       }
       window.removeEventListener('resize', onResize);
       window.removeEventListener('focus', onFocus);
@@ -4988,7 +4733,7 @@ try {
     var b = document.createElement('div');
     b.setAttribute('data-cotkhp', '1');
     b.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:2147483647;background:#7f1d1d;color:#fff;font:12px/1.4 sans-serif;padding:6px 10px;direction:ltr;word-break:break-all';
-    b.textContent = 'COTK HP v4.19 load error: ' + (err && err.message ? err.message : err);
+    b.textContent = 'COTK HP v4.23 load error: ' + (err && err.message ? err.message : err);
     (document.body || document.documentElement).appendChild(b);
   } catch (e2) {}
 }
