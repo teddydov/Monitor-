@@ -187,18 +187,28 @@ jobs:
                   }
               }
 
-              private Notification buildNotification(String statusText) {
-                  Intent openIntent = new Intent(this, MainActivity.class);
+              public static void updateNotification(android.content.Context ctx, String statusText) {
+                  if (ctx == null) return;
+                  try {
+                      String st = (statusText == null || statusText.trim().isEmpty()) ? DEFAULT_TEXT : statusText;
+                      NotificationManager nm = (NotificationManager) ctx.getSystemService(NOTIFICATION_SERVICE);
+                      if (nm != null) nm.notify(NOTIF_ID, createNotification(ctx, st));
+                  } catch (Throwable ignored) {
+                  }
+              }
+
+              private static Notification createNotification(android.content.Context ctx, String statusText) {
+                  Intent openIntent = new Intent(ctx, MainActivity.class);
                   openIntent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
                   int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
                   if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                       piFlags |= PendingIntent.FLAG_IMMUTABLE;
                   }
-                  PendingIntent pi = PendingIntent.getActivity(this, 0, openIntent, piFlags);
+                  PendingIntent pi = PendingIntent.getActivity(ctx, 0, openIntent, piFlags);
 
                   Notification.Builder b = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
-                          ? new Notification.Builder(this, CHANNEL_ID)
-                          : new Notification.Builder(this);
+                          ? new Notification.Builder(ctx, CHANNEL_ID)
+                          : new Notification.Builder(ctx);
                   b.setContentTitle(DEFAULT_TITLE)
                           .setContentText(statusText)
                           .setSmallIcon(android.R.drawable.ic_media_play)
@@ -208,6 +218,10 @@ jobs:
                       b.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE);
                   }
                   return b.build();
+              }
+
+              private Notification buildNotification(String statusText) {
+                  return createNotification(this, statusText);
               }
 
               private void acquireWakeLock() {
@@ -368,6 +382,15 @@ jobs:
               private class BackgroundWebView extends WebView {
                   BackgroundWebView(Context ctx) {
                       super(ctx);
+                  }
+
+                  @Override
+                  public void dispatchWindowVisibilityChanged(int visibility) {
+                      if (visibility != View.VISIBLE && isAnyBackgroundRunActive()) {
+                          super.dispatchWindowVisibilityChanged(View.VISIBLE);
+                          return;
+                      }
+                      super.dispatchWindowVisibilityChanged(visibility);
                   }
 
                   @Override
@@ -727,7 +750,7 @@ jobs:
                       long now = SystemClock.uptimeMillis();
                       String st = (status != null && !status.isEmpty()) ? status : lastBgStatusSent;
                       boolean shouldUpdate = !bgServiceRunning || (!st.equals(lastBgStatusSent) && (now - lastBgNotifAt) >= 8000L);
-                      if (shouldUpdate) {
+                      if (!bgServiceRunning) {
                           bgServiceRunning = true;
                           lastBgStatusSent = st;
                           lastBgNotifAt = now;
@@ -742,6 +765,10 @@ jobs:
                               }
                           } catch (Throwable ignored) {
                           }
+                      } else if (shouldUpdate) {
+                          lastBgStatusSent = st;
+                          lastBgNotifAt = now;
+                          KeepAliveService.updateNotification(this, st);
                       }
                       if (!appForeground) {
                           mainHandler.removeCallbacks(bgTickRunnable);
@@ -1346,6 +1373,22 @@ jobs:
                       }
                   }
                   super.onPause();
+              }
+
+              @Override
+              protected void onStop() {
+                  if (isAnyBackgroundRunActive()) {
+                      for (WebView wv : profileWebViews.values()) {
+                          if (wv != null) {
+                              try {
+                                  wv.onResume();
+                                  wv.resumeTimers();
+                              } catch (Exception ignored) {
+                              }
+                          }
+                      }
+                  }
+                  super.onStop();
               }
 
               @Override
